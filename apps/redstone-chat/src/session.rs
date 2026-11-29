@@ -252,6 +252,10 @@ pub struct ProseSession {
     events: mpsc::Receiver<Event>,
     commands: UnboundedSender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// Pedido de fim, ouvido mesmo durante a carga inicial.
+    stop: connector::Leaving,
+    /// Algo a enviar já passou pela fila nesta sessão (ver `ask_to_stop`).
+    queued: std::cell::Cell<bool>,
 }
 
 impl ProseSession {
@@ -260,11 +264,32 @@ impl ProseSession {
     pub fn start(jid: String, password: String, dir: PathBuf, server: Server) -> Self {
         let (event_tx, events) = mpsc::channel();
         let (commands, command_rx) = unbounded_channel();
+        let stop = connector::Leaving::default();
         let thread = std::thread::Builder::new()
             .name("prose-session".into())
-            .spawn(move || run(jid, password, dir, server, event_tx, command_rx))
+            .spawn({
+                let stop = stop.clone();
+                move || run(jid, password, dir, server, event_tx, command_rx, stop)
+            })
             .ok();
-        Self { events, commands, thread }
+        Self { events, commands, thread, stop, queued: std::cell::Cell::new(false) }
+    }
+
+    fn queue(&self, command: Command) -> bool {
+        if changes_something(&command) {
+            self.queued.set(true);
+        }
+        self.commands.send(command).is_ok()
+    }
+
+    /// Pede o fim. Durante a carga inicial ela para na próxima etapa, a não ser
+    /// que haja algo a enviar na fila: aí a fila é cumprida antes, na ordem.
+    /// Depois da carga o pedido de agora não conta: vale só o `Quit` da fila.
+    fn ask_to_stop(&self) {
+        let _ = self.commands.send(Command::Quit);
+        if !self.queued.get() {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub fn try_event(&self) -> Option<Event> {
@@ -272,117 +297,117 @@ impl ProseSession {
     }
 
     pub fn send_message(&self, to: &str, body: &str, encrypt_new: bool) -> bool {
-        self.commands.send(Command::Send { to: to.into(), body: body.into(), encrypt_new }).is_ok()
+        self.queue(Command::Send { to: to.into(), body: body.into(), encrypt_new })
     }
 
     /// Troca a foto da conta (o Prose redimensiona e publica, XEP-0084).
     pub fn set_avatar(&self, path: &std::path::Path) -> bool {
-        self.commands.send(Command::SetAvatar { path: path.to_path_buf() }).is_ok()
+        self.queue(Command::SetAvatar { path: path.to_path_buf() })
     }
 
     /// Troca o nome de exibição (perfil vCard e apelido, XEP-0172).
     pub fn set_name(&self, name: &str) -> bool {
-        self.commands.send(Command::SetName { name: name.into() }).is_ok()
+        self.queue(Command::SetName { name: name.into() })
     }
 
     /// "online", "ausente" ou "nao perturbe".
     pub fn set_availability(&self, state: &str) -> bool {
-        self.commands.send(Command::SetAvailability { state: state.into() }).is_ok()
+        self.queue(Command::SetAvailability { state: state.into() })
     }
 
     /// Manda de novo a presença com a mensagem de status escolhida.
     pub fn refresh_status_text(&self) -> bool {
-        self.commands.send(Command::SetStatusText).is_ok()
+        self.queue(Command::SetStatusText)
     }
 
     /// Liga ou desliga o OMEMO da conversa com `peer`.
     pub fn set_encryption(&self, peer: &str, on: bool) -> bool {
-        self.commands.send(Command::SetEncryption { peer: peer.into(), on }).is_ok()
+        self.queue(Command::SetEncryption { peer: peer.into(), on })
     }
 
     pub fn approve_presence(&self, jid: &str) -> bool {
-        self.commands.send(Command::ApprovePresence { jid: jid.into() }).is_ok()
+        self.queue(Command::ApprovePresence { jid: jid.into() })
     }
 
     pub fn deny_presence(&self, jid: &str) -> bool {
-        self.commands.send(Command::DenyPresence { jid: jid.into() }).is_ok()
+        self.queue(Command::DenyPresence { jid: jid.into() })
     }
 
     /// Remove o contato da lista (se `roster`) e fecha a conversa.
     pub fn remove_contact(&self, jid: &str, roster: bool) -> bool {
-        self.commands.send(Command::RemoveContact { jid: jid.into(), roster }).is_ok()
+        self.queue(Command::RemoveContact { jid: jid.into(), roster })
     }
 
     /// Bloqueia ou desbloqueia `jid` no servidor: bloqueado, nada dele chega.
     pub fn block(&self, jid: &str, block: bool) -> bool {
-        self.commands.send(Command::Block { jid: jid.into(), block }).is_ok()
+        self.queue(Command::Block { jid: jid.into(), block })
     }
 
     pub fn request_presence(&self, jid: &str) -> bool {
-        self.commands.send(Command::RequestPresence { jid: jid.into() }).is_ok()
+        self.queue(Command::RequestPresence { jid: jid.into() })
     }
 
     /// Entra numa sala com senha (salas protegidas).
     pub fn join_room_with(&self, jid: &str, password: Option<String>) -> bool {
-        self.commands.send(Command::JoinRoom { jid: jid.into(), password }).is_ok()
+        self.queue(Command::JoinRoom { jid: jid.into(), password })
     }
 
     /// Avisa o contato (ou a sala) que estamos digitando, ou que paramos.
     pub fn set_composing(&self, peer: &str, on: bool) -> bool {
-        self.commands.send(Command::Composing { peer: peer.into(), on }).is_ok()
+        self.queue(Command::Composing { peer: peer.into(), on })
     }
 
     /// Manda um arquivo já copiado para a pasta do app.
     pub fn send_file(&self, to: &str, path: &std::path::Path, encrypt_new: bool) -> bool {
-        self.commands.send(Command::SendFile { to: to.into(), path: path.to_path_buf(), encrypt_new, sticker: false }).is_ok()
+        self.queue(Command::SendFile { to: to.into(), path: path.to_path_buf(), encrypt_new, sticker: false })
     }
 
     /// Manda uma figurinha da biblioteca (XEP-0449).
     pub fn send_sticker(&self, to: &str, path: &std::path::Path, encrypt_new: bool) -> bool {
-        self.commands.send(Command::SendFile { to: to.into(), path: path.to_path_buf(), encrypt_new, sticker: true }).is_ok()
+        self.queue(Command::SendFile { to: to.into(), path: path.to_path_buf(), encrypt_new, sticker: true })
     }
 
     pub fn react(&self, peer: &str, id: &str, emoji: &str) -> bool {
-        self.commands.send(Command::React { peer: peer.into(), id: id.into(), emoji: emoji.into() }).is_ok()
+        self.queue(Command::React { peer: peer.into(), id: id.into(), emoji: emoji.into() })
     }
 
     pub fn edit(&self, peer: &str, id: &str, text: &str) -> bool {
-        self.commands.send(Command::Edit { peer: peer.into(), id: id.into(), text: text.into() }).is_ok()
+        self.queue(Command::Edit { peer: peer.into(), id: id.into(), text: text.into() })
     }
 
     pub fn mark_read(&self, peer: &str, id: &str) -> bool {
-        self.commands.send(Command::MarkRead { peer: peer.into(), id: id.into() }).is_ok()
+        self.queue(Command::MarkRead { peer: peer.into(), id: id.into() })
     }
 
     pub fn retract(&self, peer: &str, id: &str) -> bool {
-        self.commands.send(Command::Retract { peer: peer.into(), id: id.into() }).is_ok()
+        self.queue(Command::Retract { peer: peer.into(), id: id.into() })
     }
 
     /// Pede os aparelhos OMEMO de um contato (chega como `PeerDevices`).
     pub fn load_devices(&self, peer: &str) -> bool {
-        self.commands.send(Command::LoadDevices { peer: peer.into() }).is_ok()
+        self.queue(Command::LoadDevices { peer: peer.into() })
     }
 
     /// Salas públicas de um servidor (vazio: o da conta).
     pub fn search_rooms(&self, server: &str) -> bool {
-        self.commands.send(Command::SearchRooms { server: server.into() }).is_ok()
+        self.queue(Command::SearchRooms { server: server.into() })
     }
 
     /// Sai da sala. `forget`: também tira da lista de salas salvas (senão ela
     /// fica salva, sem entrar sozinha).
     pub fn leave_room(&self, jid: &str, forget: bool) -> bool {
-        self.commands.send(Command::LeaveRoom { jid: jid.into(), forget }).is_ok()
+        self.queue(Command::LeaveRoom { jid: jid.into(), forget })
     }
 
     /// Desliga sem esperar a thread terminar (o app está saindo da tela e o
     /// Windows pode suspendê-lo a qualquer momento; a despedida segue sozinha).
     pub fn stop_detached(mut self) {
-        let _ = self.commands.send(Command::Quit);
+        self.ask_to_stop();
         drop(self.thread.take());
     }
 
     pub fn quit(&mut self) {
-        let _ = self.commands.send(Command::Quit);
+        self.ask_to_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -411,6 +436,7 @@ fn run(
     server: Server,
     events: mpsc::Sender<Event>,
     commands: UnboundedReceiver<Command>,
+    stop: connector::Leaving,
 ) {
     // O tokio-xmpp usa o provedor padrão do processo; só o primeiro registro vale.
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -432,7 +458,7 @@ fn run(
         }
     }
     let Some(rt) = RUNTIME.get() else { return };
-    let (reason, auth_failed) = rt.block_on(session(jid, password, dir, server, &events, commands));
+    let (reason, auth_failed) = rt.block_on(session(jid, password, dir, server, &events, commands, stop));
     let _ = events.send(Event::Offline { reason, auth_failed });
 }
 
@@ -573,6 +599,23 @@ async fn leave(client: &Client, leaving: &connector::Leaving) {
     client.disconnect().await;
 }
 
+/// O comando manda algo que a pessoa pediu (perder seria notado)?
+fn changes_something(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Composing { .. } | Command::MarkRead { .. } | Command::LoadDevices { .. } | Command::SearchRooms { .. } | Command::Quit
+    )
+}
+
+/// Fim pedido durante a carga inicial: o laço ainda não lê os comandos, e a
+/// conexão ficava viva até a carga acabar (10 a 16 s). A carga para entre uma
+/// etapa (ou conversa) e outra, e NUNCA fecha a conexão no meio de uma: sem
+/// conta conectada o Prose não lê a cópia já decifrada das mensagens OMEMO e
+/// grava o texto reserva por cima dela (visto no Lumia, pacote 1413).
+fn asked_to_stop(stop: &connector::Leaving) -> bool {
+    stop.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Devolve (motivo do fim, senha recusada).
 async fn session(
     jid: String,
@@ -581,6 +624,7 @@ async fn session(
     server: Server,
     events: &mpsc::Sender<Event>,
     mut commands: UnboundedReceiver<Command>,
+    stop: connector::Leaving,
 ) -> (String, bool) {
     let emit = |e: Event| events.send(e).is_ok();
 
@@ -607,8 +651,10 @@ async fn session(
         Arc::new(SessionRepository::new(store.clone())),
         Arc::new(OsRngProvider),
     ));
+    let keys = crate::omemo_keys::Keys::open(dir.join("omemo-chaves.txt"));
+    let signal = Arc::new(crate::omemo_keys::Keeper::new(signal, keys.clone()));
     let client = Client::builder()
-        .set_connector_provider(connector::provider(server, leaving.clone()))
+        .set_connector_provider(connector::provider(server, leaving.clone(), keys.clone()))
         .set_encryption_service(signal)
         .set_store(store)
         .set_avatar_repository(avatars)
@@ -625,7 +671,13 @@ async fn session(
         Ok(Err(e)) => return (format!("login: {e}"), false),
         Err(_) => return (format!("login: tempo esgotado ({} s)", CONNECT_TIMEOUT.as_secs()), false),
     }
+    let left = || ("saiu".to_string(), false);
+    if asked_to_stop(&stop) {
+        leave(&client, &leaving).await;
+        return left();
+    }
     if !emit(Event::Online { jid: me.to_string() }) {
+        leave(&client, &leaving).await;
         return ("o app fechou".into(), false);
     }
     // Sem isso o Prose não acompanha as conversas (salas) e não avisa mensagens.
@@ -650,6 +702,10 @@ async fn session(
             Err(e) => crate::log(&format!("OMEMO: chaves deste aparelho: {e:?}")),
         }
     }
+    if asked_to_stop(&stop) {
+        leave(&client, &leaving).await;
+        return left();
+    }
     send_contacts(&client, &emit).await;
     send_requests(&client, &emit).await;
     send_blocked(&client, &emit).await;
@@ -667,7 +723,7 @@ async fn session(
     // foto; ela sumia do painel até ser trocada de novo.
     let own_photo = own_photo(&client, &me.to_string(), &dir.join("Conta")).await;
     send_account(&client, &emit, &mut last_account, &own_photo).await;
-    let mut shown = Shown { photo_dir: dir.join("Salas"), ..Shown::default() };
+    let mut shown = Shown { photo_dir: dir.join("Salas"), stop: stop.clone(), ..Shown::default() };
     // Avisos de sala (alguém entrou, saiu, mudou o status...) chegam aos montes;
     // marcam `dirty` e a releitura acontece no máximo a cada SIDEBAR_EVERY.
     let mut dirty = false;
@@ -682,9 +738,16 @@ async fn session(
     };
     sync_sidebar(&client, &me, &mut rooms, &mut seen, &saved, &mut shown, &emit).await;
     let mut status_text = StatusText::default();
+    if asked_to_stop(&stop) {
+        leave(&client, &leaving).await;
+        return left();
+    }
     status_text.send(&client, false).await;
     // As marcadas para entrar sozinhas, e em que o Prose ainda não está, entram já.
     for (jid, conference) in &saved {
+        if asked_to_stop(&stop) {
+            break;
+        }
         if matches!(conference.autojoin, Autojoin::True) && !rooms.contains_key(jid) {
             if let Ok(id) = BareJid::new(jid) {
                 if let Err(e) = client.rooms.join_room(&MucId::from(id), conference.password.as_deref()).await {
@@ -694,6 +757,10 @@ async fn session(
         }
     }
 
+    if asked_to_stop(&stop) {
+        leave(&client, &leaving).await;
+        return left();
+    }
     loop {
         tokio::select! {
             ev = prose_rx.recv() => {
@@ -1327,6 +1394,8 @@ const SIDEBAR_EVERY: Duration = Duration::from_secs(3);
 /// O que já foi mandado à tela, para não repetir o que não mudou.
 #[derive(Default)]
 struct Shown {
+    /// O app pediu o fim: a carga para na próxima conversa.
+    stop: connector::Leaving,
     rooms: Option<Vec<RoomInfo>>,
     encryption: HashMap<String, bool>,
     /// Foto de cada sala (já consultada; `None`: a sala não tem foto).
@@ -1421,6 +1490,9 @@ async fn sync_sidebar(
     // Fotos das salas: uma consulta por sala e por conexão (o Prose não busca).
     for item in items.iter().filter(|i| !matches!(i.room, RoomEnvelope::DirectMessage(_))) {
         let jid = item.room.to_generic_room().jid().to_string();
+        if asked_to_stop(&shown.stop) {
+            return;
+        }
         if !shown.photos.contains_key(&jid) {
             let photo = room_photo(client, &jid, &shown.photo_dir).await;
             crate::log(&format!(
@@ -1479,6 +1551,9 @@ async fn sync_sidebar(
         let peer = generic.jid().to_string();
         if rooms.contains_key(&peer) {
             continue;
+        }
+        if asked_to_stop(&shown.stop) {
+            return;
         }
         let nick = own_nick(&item.room);
         rooms.insert(peer.clone(), item.room.clone());
@@ -1618,7 +1693,7 @@ fn to_line(m: prose_core_client::dtos::Message, me: &UserId, nick: Option<&str>)
     let body = if m.flags.is_encrypted && is_omemo_fallback(&m.body.raw) {
         // O histórico relido traz as mesmas mensagens: uma linha por mensagem.
         if crate::omemo::first_time(&m.id.to_string()) {
-            crate::log(&format!("OMEMO: mensagem {} não abriu neste aparelho (veio só o texto reserva)", m.id));
+            crate::log(&format!("OMEMO: mensagem {} não abriu neste aparelho (veio só o texto reserva), de {} em {}", m.id, m.from.id.to_string(), m.timestamp.format("%d/%m %H:%M UTC")));
         }
         OMEMO_UNREADABLE.to_string()
     } else {
@@ -1786,5 +1861,33 @@ async fn send_requests(client: &Client, emit: &impl Fn(Event) -> bool) {
         Err(e) => {
             emit(Event::Notice(format!("pedidos de presenca: {e:?}")));
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    fn session() -> (ProseSession, UnboundedReceiver<Command>) {
+        let (_, events) = mpsc::channel();
+        let (commands, rx) = unbounded_channel();
+        let stop = connector::Leaving::default();
+        (ProseSession { events, commands, thread: None, stop, queued: std::cell::Cell::new(false) }, rx)
+    }
+
+    #[tokio::test]
+    async fn fila_do_fim() {
+        // Nada a enviar ("digitando" não conta): a carga para.
+        let (s, _rx) = session();
+        s.queue(Command::Composing { peer: "a@b".into(), on: true });
+        s.ask_to_stop();
+        assert!(asked_to_stop(&s.stop));
+        // Mensagem na fila: ela vai antes do Quit, e a conexão não fecha antes.
+        let (s, mut rx) = session();
+        s.queue(Command::Send { to: "a@b".into(), body: "oi".into(), encrypt_new: false });
+        s.ask_to_stop();
+        assert!(!asked_to_stop(&s.stop));
+        assert!(matches!(rx.recv().await, Some(Command::Send { .. })));
+        assert!(matches!(rx.recv().await, Some(Command::Quit)));
     }
 }

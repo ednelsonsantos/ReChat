@@ -29,6 +29,7 @@
 
 mod connector;
 mod omemo;
+mod omemo_keys;
 mod gif;
 mod session;
 mod accounts;
@@ -433,8 +434,13 @@ const PAGE: &str = r##"
         <TextBlock x:Name="SettingsAbout" FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="0,2,0,0"/>
         <TextBlock Text="Novidades desta versão" FontSize="15" Foreground="White" Margin="0,14,0,0"/>
         <TextBlock x:Name="SettingsNews" FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="0,2,0,0"/>
-        <HyperlinkButton Content="Ver o changelog completo" Foreground="#E8566E" Margin="0,6,0,0"
-                         NavigateUri="https://github.com/ednelsonsantos/ReChat/blob/main/CHANGELOG.md"/>
+        <HyperlinkButton x:Name="ChangelogToggle" Content="Ver o changelog" Foreground="#E8566E" Margin="0,6,0,0"
+                         AllowFocusOnInteraction="False"/>
+        <StackPanel x:Name="ChangelogBox" Visibility="Collapsed">
+          <TextBlock FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" IsTextSelectionEnabled="True"
+                     Text="&#x2705; validado no Lumia  &#x1F538; em teste  &#x26A0; problema conhecido&#10;Com os detalhes, no computador: github.com/ednelsonsantos/ReChat"/>
+          <TextBlock x:Name="ChangelogText" FontSize="13" Foreground="#E0E0E0" TextWrapping="Wrap" Margin="0,10,0,0"/>
+        </StackPanel>
       </StackPanel>
     </ScrollViewer>
   </Grid>
@@ -614,6 +620,11 @@ const PAGE: &str = r##"
     <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="12,6,12,6">
       <ItemsControl x:Name="Messages"/>
     </ScrollViewer>
+    <!-- Dia e hora do que está no topo, só enquanto a conversa rola. -->
+    <Border x:Name="ScrollDate" Grid.Row="2" Visibility="Collapsed" IsHitTestVisible="False" VerticalAlignment="Top"
+            HorizontalAlignment="Center" Margin="0,8,0,0" Padding="12,4,12,5" CornerRadius="12" Background="#E6262626">
+      <TextBlock x:Name="ScrollDateText" FontSize="13" Foreground="#E0E0E0"/>
+    </Border>
     <!-- Resposta: aparece acima do campo, como nos apps atuais. -->
     <Grid x:Name="ReplyBar" Grid.Row="2" VerticalAlignment="Bottom" Visibility="Collapsed" Background="#1A1A1A"
           Padding="12,6,4,6">
@@ -946,6 +957,8 @@ struct Ui {
     chat_name: ComPtr,
     chat_status: ComPtr,
     scroll: ComPtr,
+    scroll_date: ComPtr,
+    scroll_date_text: ComPtr,
     messages: ComPtr,
     message_menu: ComPtr,
     menu_preview: ComPtr,
@@ -1082,6 +1095,35 @@ thread_local! {
 /// O que mudou nesta versão, para Configurações > Sobre. Atualizar a cada pacote.
 const NEWS: &str = include_str!("../novidades.txt");
 
+/// Resumo do CHANGELOG.md, gerado por build.rs.
+const CHANGELOG: &str = include_str!(concat!(env!("OUT_DIR"), "/changelog.txt"));
+
+thread_local! {
+    /// Botão, caixa e texto do changelog.
+    static CHANGELOG_UI: RefCell<Option<(ComPtr, ComPtr, ComPtr)>> = const { RefCell::new(None) };
+    static CHANGELOG_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mostra ou esconde o changelog. O texto só é montado ao abrir: a tela de
+/// configurações abre sem esse peso.
+fn toggle_changelog() {
+    let open = !CHANGELOG_OPEN.with(|o| o.get());
+    CHANGELOG_OPEN.with(|o| o.set(open));
+    CHANGELOG_UI.with(|c| {
+        let Ok(ui) = c.try_borrow() else { return };
+        let Some((button, panel, text)) = ui.as_ref() else { return };
+        if open {
+            log(&format!("changelog aberto no app ({} linhas)", CHANGELOG.lines().count()));
+        }
+        let result = xaml::set_text_block_text(text, if open { CHANGELOG } else { "" })
+            .and_then(|()| xaml::set_visible(panel, open))
+            .and_then(|()| xaml::set_content_text(button, if open { "Fechar o changelog" } else { "Ver o changelog" }));
+        if let Err(e) = result {
+            log(&format!("changelog: {e}"));
+        }
+    });
+}
+
 /// A versão do pacote instalado; fora de um pacote, a do Cargo.toml.
 fn app_version() -> String {
     winrt::package_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
@@ -1198,6 +1240,8 @@ fn build_ui() -> winrt::Result<()> {
         chat_name: find("ChatName")?,
         chat_status: find("ChatStatus")?,
         scroll: find("Scroll")?,
+        scroll_date: find("ScrollDate")?,
+        scroll_date_text: find("ScrollDateText")?,
         messages: find("Messages")?,
         message_menu: find("MessageMenu")?,
         menu_preview: find("MenuPreview")?,
@@ -1377,6 +1421,9 @@ fn build_ui() -> winrt::Result<()> {
         ),
     )?;
     xaml::set_text_block_text(&find("SettingsNews")?, NEWS.trim())?;
+    let changelog = (find("ChangelogToggle")?, find("ChangelogBox")?, find("ChangelogText")?);
+    xaml::on_click(&changelog.0, toggle_changelog)?;
+    CHANGELOG_UI.with(|c| *c.borrow_mut() = Some(changelog));
     // Tema: aplica o salvo antes de assinar o Toggled (que salvaria de novo).
     let oled = load_setting("oled", true);
     xaml::set_toggle(&ui.settings_oled, oled)?;
@@ -3088,6 +3135,7 @@ fn on_tick(_args: Ptr) {
     poll_photo_pick();
     poll_composing();
     poll_lists();
+    poll_scroll_date();
     poll_launch_argument();
     if MEDIA_READY.swap(false, std::sync::atomic::Ordering::SeqCst) && open_peer().is_some() {
         render_conversation();
@@ -3182,8 +3230,10 @@ fn handle_event(event: Event) {
                 });
                 if !missing.is_empty() {
                     log(&format!(
-                        "histórico: {} mensagem(ns) que chegaram sem a conexão principal ({})",
+                        "histórico: {} mensagem(ns) que chegaram sem a conexão principal, {} nossa(s), a última há {} s ({})",
                         missing.len(),
+                        missing.iter().filter(|m| m.mine).count(),
+                        Utc::now().timestamp() - missing.iter().map(|m| m.stamp).max().unwrap_or_default(),
                         if room_info(&peer).is_some() { format!("sala {peer}") } else { format!("conversa com {peer}") }
                     ));
                 }
@@ -4720,6 +4770,96 @@ fn poll_lists() {
             }
         });
     }
+}
+
+thread_local! {
+    /// Onde a conversa estava na última olhada, quantas olhadas a data ainda
+    /// fica na tela e o texto que está nela.
+    static SCROLL_AT: std::cell::Cell<f64> = const { std::cell::Cell::new(-1.0) };
+    static DATE_TICKS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static DATE_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
+    static DATE_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Olhadas (de 200 ms) que a data fica depois de a conversa parar de rolar.
+const DATE_STAYS: u8 = 7;
+
+/// Dia e hora de uma mensagem para a data flutuante.
+fn scroll_label(stamp: i64) -> String {
+    format!("{} \u{2022} {}", day_label(stamp), hour(stamp))
+}
+
+/// Chamado pelo timer: enquanto a pessoa rola a conversa, mostra o dia e a hora
+/// da mensagem do topo, como o Gajim e o Conversations mostram o dia.
+fn poll_scroll_date() {
+    let open = STATE.with(|s| s.try_borrow().is_ok_and(|s| s.open.is_some()));
+    // Rolando sozinha (conversa aberta agora, mensagem nova) ou fora dela: nada.
+    if !open || SCROLL_TICKS.with(|t| t.get()) > 0 {
+        SCROLL_AT.with(|a| a.set(-1.0));
+        hide_scroll_date();
+        return;
+    }
+    let found = STATE.with(|s| {
+        let s = s.try_borrow().ok()?;
+        let ui = s.ui.as_ref()?;
+        let (at, end) = xaml::scroll_position(&ui.scroll).ok()?;
+        let before = SCROLL_AT.with(|a| a.replace(at));
+        // Parada, primeira olhada ou chegando ao fim (o teclado abrindo também rola).
+        if before < 0.0 || (at - before).abs() < 2.0 || at >= end - 2.0 {
+            return Some(None);
+        }
+        match xaml::first_visible_item(&ui.messages, &ui.scroll, "msg") {
+            Ok(name) => {
+                let index: usize = name?.strip_prefix("msg")?.parse().ok()?;
+                match s.conversations.get(s.open.as_ref()?)?.entries.get(index)? {
+                    Entry::Message(line) => Some(Some(scroll_label(line.stamp))),
+                    Entry::Notice(_) => None,
+                }
+            }
+            Err(e) => {
+                if !DATE_LOGGED.with(|l| l.replace(true)) {
+                    log(&format!("data ao rolar: {e}"));
+                }
+                None
+            }
+        }
+    });
+    match found.flatten() {
+        Some(text) => {
+            let showing = DATE_TICKS.with(|t| t.replace(DATE_STAYS)) > 0;
+            let changed = DATE_TEXT.with(|t| t.borrow().as_str() != text);
+            STATE.with(|s| {
+                let Ok(s) = s.try_borrow() else { return };
+                let Some(ui) = s.ui.as_ref() else { return };
+                if changed {
+                    let _ = xaml::set_text_block_text(&ui.scroll_date_text, &text);
+                }
+                if !showing {
+                    let _ = xaml::set_visible(&ui.scroll_date, true);
+                }
+            });
+            if !DATE_LOGGED.with(|l| l.replace(true)) {
+                log("data ao rolar: ok");
+            }
+            DATE_TEXT.with(|t| *t.borrow_mut() = text);
+        }
+        None => match DATE_TICKS.with(|t| t.get()) {
+            0 => {}
+            1 => hide_scroll_date(),
+            n => DATE_TICKS.with(|t| t.set(n - 1)),
+        },
+    }
+}
+
+fn hide_scroll_date() {
+    if DATE_TICKS.with(|t| t.replace(0)) == 0 {
+        return;
+    }
+    STATE.with(|s| {
+        if let Some(ui) = s.try_borrow().ok().as_ref().and_then(|s| s.ui.as_ref()) {
+            let _ = xaml::set_visible(&ui.scroll_date, false);
+        }
+    });
 }
 
 /// Refaz as duas listas.
@@ -6817,6 +6957,22 @@ mod extras_tests {
         for t in ["`código`", "veja `código` aqui", "`a b`."] {
             let out = rich_inlines(t).unwrap_or_default();
             assert!(out.contains(CODE_FONT) && !out.contains('`'), "{t}: {out}");
+        }
+    }
+
+    #[test]
+    fn data_ao_rolar() {
+        let now = Utc::now().timestamp();
+        assert!(scroll_label(now).starts_with("Hoje \u{2022} "));
+        assert!(scroll_label(now - 10 * 86400).contains('/'));
+    }
+
+    #[test]
+    fn changelog_do_app() {
+        assert!(CHANGELOG.starts_with("Em teste"), "{}", &CHANGELOG[..60]);
+        assert!(CHANGELOG.contains("\n2026-11-15\n") && CHANGELOG.lines().count() > 100);
+        for bad in ["**", "](", "`", "🧪", "CLAUDE", "<img", "Testes no aparelho em fotos"] {
+            assert!(!CHANGELOG.contains(bad), "sobrou {bad}");
         }
     }
 

@@ -204,7 +204,7 @@ Várias contas só aparecem em aparelhos com 1 GB de memória ou mais (como o Lu
 | **Conexão com o app fechado** | Desligado (recomendado): ao sair da tela, só a vigia fica ligada. Ligado: o app continua conectado e gasta mais bateria. |
 | **Avisos das salas com o app fechado** | Padrão das salas: só menções, todas ou nenhum. |
 | **Bloqueados** | Lista de quem você bloqueou. |
-| **Sobre o RedstoneChat** | Versão instalada, novidades dela e o link para o changelog completo. |
+| **Sobre o RedstoneChat** | Versão instalada, novidades dela e **Ver o changelog**, que abre dentro do app. |
 
 ## 13. Avisos com o app fechado
 

@@ -1301,6 +1301,94 @@ pub fn start_timer(interval: std::time::Duration, tick: fn(Ptr)) -> Result<()> {
     Ok(())
 }
 
+/// Quanto o ScrollViewer já rolou e o máximo que pode rolar.
+pub fn scroll_position(scroll_viewer: &ComPtr) -> Result<(f64, f64)> {
+    const IID_ISCROLLVIEWER: GUID = GUID::from_u128(0x64e9be00_4dc1_493d_abe7_cbd3c577490d);
+    const GET_VERTICALOFFSET: usize = 45;
+    const GET_SCROLLABLEHEIGHT: usize = 47;
+    let sv = scroll_viewer.cast(&IID_ISCROLLVIEWER, "IScrollViewer")?;
+    let read = |slot: usize, what: &'static str| -> Result<f64> {
+        let get: extern "system" fn(Ptr, *mut f64) -> HRESULT = unsafe { std::mem::transmute(sv.slot(slot)) };
+        let mut value = 0.0;
+        check(get(sv.0, &mut value), what)?;
+        Ok(value)
+    };
+    Ok((read(GET_VERTICALOFFSET, "VerticalOffset")?, read(GET_SCROLLABLEHEIGHT, "ScrollableHeight")?))
+}
+
+/// Nome do primeiro item da lista que aparece (mesmo em parte) na área de
+/// `scroll_viewer`, entre os que têm `x:Name` começando por `prefix`. A busca
+/// é pela metade: uns 6 itens medidos em 60.
+pub fn first_visible_item(list: &ComPtr, scroll_viewer: &ComPtr, prefix: &str) -> Result<Option<String>> {
+    const IVECTOR_GETAT: usize = 6;
+    const IVECTOR_GET_SIZE: usize = 7;
+    const IUIELEMENT_TRANSFORMTOVISUAL: usize = 98;
+    const IFRAMEWORKELEMENT_GET_ACTUALHEIGHT: usize = 14;
+    const IID_IGENERALTRANSFORM: GUID = GUID::from_u128(0xa06798b7_a2ec_415f_ade2_eade9333f2c7);
+    const IGENERALTRANSFORM_TRANSFORMPOINT: usize = 7;
+    let vector = list_vector(list)?;
+    let viewport = scroll_viewer.cast(&IID_IUIELEMENT, "IUIElement")?;
+    let size: extern "system" fn(Ptr, *mut u32) -> HRESULT = unsafe { std::mem::transmute(vector.slot(IVECTOR_GET_SIZE)) };
+    let get_at: extern "system" fn(Ptr, u32, *mut Ptr) -> HRESULT = unsafe { std::mem::transmute(vector.slot(IVECTOR_GETAT)) };
+    let item = |i: u32| -> Result<ComPtr> {
+        let mut out = null_mut();
+        check(get_at(vector.0, i, &mut out), "Items.GetAt")?;
+        Ok(ComPtr(out))
+    };
+    // Parte de baixo do item, medida a partir do topo da área visível.
+    // `None`: recolhido, o XAML não dá posição a ele.
+    let measured = |i: u32| -> Result<Option<f64>> {
+        let ui = item(i)?.cast(&IID_IUIELEMENT, "IUIElement")?;
+        let transform: extern "system" fn(Ptr, Ptr, *mut Ptr) -> HRESULT =
+            unsafe { std::mem::transmute(ui.slot(IUIELEMENT_TRANSFORMTOVISUAL)) };
+        let mut out = null_mut();
+        check(transform(ui.0, viewport.0, &mut out), "UIElement.TransformToVisual")?;
+        let transform = ComPtr(out).cast(&IID_IGENERALTRANSFORM, "IGeneralTransform")?;
+        // `Point` são 2 floats: no ARM32 vão soltos em s0 e s1 (a mesma
+        // armadilha do `Thickness`, em `put_margin`).
+        let point: extern "system" fn(Ptr, f32, f32, *mut [f32; 2]) -> HRESULT =
+            unsafe { std::mem::transmute(transform.slot(IGENERALTRANSFORM_TRANSFORMPOINT)) };
+        let mut at = [0f32; 2];
+        check(point(transform.0, 0.0, 0.0, &mut at), "GeneralTransform.TransformPoint")?;
+        let fe = ui.cast(&IID_IFRAMEWORKELEMENT, "IFrameworkElement")?;
+        let height: extern "system" fn(Ptr, *mut f64) -> HRESULT =
+            unsafe { std::mem::transmute(fe.slot(IFRAMEWORKELEMENT_GET_ACTUALHEIGHT)) };
+        let mut h = 0.0;
+        check(height(fe.0, &mut h), "FrameworkElement.ActualHeight")?;
+        Ok((h > 0.0).then(|| f64::from(at[1]) + h))
+    };
+    // Um recolhido vale pela posição do item de cima.
+    let bottom = |i: u32| -> Result<f64> {
+        for j in (0..=i).rev() {
+            if let Some(y) = measured(j)? {
+                return Ok(y);
+            }
+        }
+        Ok(-1.0)
+    };
+    let mut total = 0u32;
+    check(size(vector.0, &mut total), "Items.Size")?;
+    let (mut low, mut high) = (0, total);
+    while low < high {
+        let middle = (low + high) / 2;
+        if bottom(middle)? > 0.0 {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    // O primeiro pode ser o separador do dia, sem nome: vale o item seguinte.
+    for i in low..total {
+        let name = item(i)?
+            .cast(&IID_IFRAMEWORKELEMENT, "IFrameworkElement")?
+            .get_string(IFRAMEWORKELEMENT_GET_NAME, "FrameworkElement.Name")?;
+        if name.starts_with(prefix) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// Rola um ScrollViewer até o fim (ex.: última mensagem).
 pub fn scroll_to_end(scroll_viewer: &ComPtr) -> Result<()> {
     // Atualiza o layout antes, para o fim já incluir o texto recém-colocado.

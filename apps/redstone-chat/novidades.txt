@@ -1,5 +1,5 @@
-• A versão do pacote, as novidades e o link do changelog aparecem aqui.
-• O app não manda mais avisos automáticos de OMEMO; a mensagem que não abriu fica numa linha curta.
-• Até 2 contas, em aparelhos com 1 GB de memória ou mais.
-• Reconexão na hora ao desbloquear o celular ou voltar ao app.
-• Código entre crases com letra de largura fixa.
+• Mensagem cifrada que já abriu continua abrindo, mesmo se o app fechar no meio da carga.
+• Ao rolar a conversa, o dia e a hora aparecem no topo.
+• O changelog abre aqui, dentro do app.
+• Sair da tela enquanto o app carrega desliga a conexão em seguida.
+• O app não manda mais avisos automáticos de OMEMO.

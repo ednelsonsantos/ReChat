@@ -44,6 +44,7 @@ pub type Server = Option<(String, u16)>;
 struct Connector {
     server: Server,
     leaving: Leaving,
+    keys: Arc<crate::omemo_keys::Keys>,
 }
 
 /// Ligada pela sessão antes de ela mesma pedir o fim da conexão (trocar de
@@ -51,8 +52,8 @@ struct Connector {
 /// ser o Prose desistindo depois do ping sem resposta.
 pub type Leaving = Arc<AtomicBool>;
 
-pub fn provider(server: Server, leaving: Leaving) -> ConnectorProvider {
-    Box::new(move || Box::new(Connector { server: server.clone(), leaving: leaving.clone() }))
+pub fn provider(server: Server, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>) -> ConnectorProvider {
+    Box::new(move || Box::new(Connector { server: server.clone(), leaving: leaving.clone(), keys: keys.clone() }))
 }
 
 fn init_client(jid: &FullJid, password: SecretString, server: &Server) -> XmppClient {
@@ -100,7 +101,7 @@ impl ConnectorTrait for Connector {
                 }
             }
         }
-        Ok(Box::new(Connection::new(client, event_handler, self.leaving.clone())))
+        Ok(Box::new(Connection::new(client, event_handler, self.leaving.clone(), self.keys.clone())))
     }
 }
 
@@ -143,7 +144,7 @@ struct Owner {
 }
 
 impl Connection {
-    fn new(client: XmppClient, event_handler: ConnectionEventHandler, leaving: Leaving) -> Self {
+    fn new(client: XmppClient, event_handler: ConnectionEventHandler, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sender = Arc::new(tx);
         let (mut writer, mut reader) = client.split();
@@ -178,6 +179,8 @@ impl Connection {
                             {
                                 crate::log("OMEMO: prekey=\"0\"/\"1\" (Monal e clientes de iOS) trocado por false/true para o Prose ler");
                             }
+                            // Mensagem OMEMO que já abriu: não é aberta de novo.
+                            keys.note(&mut stanza);
                             // Retirada no formato atual (Gajim, Conversations): o
                             // Prose só lê o antigo.
                             if retract_incoming(&mut stanza) > 0 && !RETRACT_LOGGED.swap(true, Ordering::Relaxed) {

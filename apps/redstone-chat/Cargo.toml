@@ -39,6 +39,8 @@ serde_json = "1"
 stringprep = "0.1"
 # Figurinhas: sem duplicata na biblioteca (sha256 dos bytes, como o isaCloud).
 sha2 = "0.10"
+# Chaves OMEMO já abertas (omemo_keys.rs), a versão do Prose.
+base64 = "0.22"
 # Avisos e erros do Prose (OMEMO, por exemplo) no nosso log.
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
