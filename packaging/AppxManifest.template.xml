@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifesto do app de teste do Lumia. $name$, $display$, $exe$, $productid$, $version$ e $arch$ são preenchidos por
+  scripts/package-uwp.ps1. O Publisher precisa ser igual ao assunto do
+  certificado que assina o pacote.
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         IgnorableNamespaces="uap mp">
+  <Identity Name="$name$" Publisher="CN=XmppRust Test" Version="$version$" ProcessorArchitecture="$arch$" />
+  <mp:PhoneIdentity PhoneProductId="$productid$" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+  <Properties>
+    <DisplayName>$display$</DisplayName>
+    <PublisherDisplayName>Xmpp-Rust</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <!-- 15063 = Windows 10 Mobile 1703, a última versão do Lumia 640 XL. -->
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.15063.0" MaxVersionTested="10.0.15063.0" />
+    <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.33519.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="pt-BR" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="$exe$" EntryPoint="LumiaProbe.App">
+      <uap:VisualElements DisplayName="$display$" Description="Teste do cliente XMPP em Rust"
+                          Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
+                          BackgroundColor="#1e3a5f">
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <!-- Sem esta, o UWP bloqueia conexões para a rede local (10.x.x.x, 192.168.x.x). -->
+    <Capability Name="privateNetworkClientServer" />
+  </Capabilities>
+</Package>

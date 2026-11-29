@@ -1,0 +1,56 @@
+# Servidor de teste do S1 (socket broker) num servidor Linux com Docker (ex.: pelo Portainer)
+# (Stacks > Add stack > Web editor: cole este arquivo).
+#
+# Manda "Mensagem N do servidor (HH:MM:SS)" a cada 60 s para quem conectar na
+# porta 5299 e mostra no log do container o que o Lumia responde.
+# No Broker Check, use o IP do servidor. Depois do teste, remova o stack.
+services:
+  broker-test:
+    image: python:3.12-alpine
+    container_name: redstone-broker-test
+    ports:
+      - "5299:5299"
+    environment:
+      TZ: America/Sao_Paulo
+    restart: "no"
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        import socket, threading, time
+        EVERY = 60
+        def now():
+            return time.strftime("%H:%M:%S")
+        def client(conn, addr):
+            print(f"[{now()}] conectou: {addr}")
+            conn.settimeout(1.0)
+            n, last = 0, time.time()
+            try:
+                while True:
+                    try:
+                        data = conn.recv(4096)
+                        if not data:
+                            print(f"[{now()}] {addr} fechou")
+                            return
+                        print(f"[{now()}] do Lumia: {data.decode('utf-8', 'replace').strip()}")
+                    except socket.timeout:
+                        pass
+                    if time.time() - last >= EVERY:
+                        n += 1
+                        last = time.time()
+                        text = f"Mensagem {n} do servidor ({now()})"
+                        conn.sendall((text + "\n").encode())
+                        print(f"[{now()}] enviado: {text}")
+            except OSError as e:
+                print(f"[{now()}] {addr} caiu: {e}")
+            finally:
+                conn.close()
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", 5299))
+        srv.listen()
+        print(f"[{now()}] esperando o Lumia na porta 5299")
+        while True:
+            conn, addr = srv.accept()
+            threading.Thread(target=client, args=(conn, addr), daemon=True).start()

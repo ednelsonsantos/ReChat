@@ -1,0 +1,23 @@
+[package]
+name = "tls-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+ring = ["dep:rustls", "rustls/ring"]
+aws = ["dep:rustls", "rustls/aws_lc_rs"]
+rustcrypto = ["dep:rustls", "dep:rustls-rustcrypto"]
+native = ["dep:native-tls"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"], optional = true }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+native-tls = { version = "0.2", optional = true }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"

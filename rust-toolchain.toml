@@ -1,0 +1,10 @@
+# Os alvos *-uwp-windows-msvc sao Tier 3: nao tem std pronta no rustup,
+# entao compilamos a std junto (-Z build-std), o que exige nightly e rust-src.
+#
+# Depois que o primeiro build ARM32 funcionar, fixe a data do nightly aqui
+# (ex.: channel = "nightly-2026-11-15") para um nightly novo nao quebrar o build.
+# O script scripts/setup.ps1 grava a versao instalada em logs/toolchain.txt.
+[toolchain]
+channel = "nightly"
+components = ["rust-src", "rustfmt", "clippy"]
+profile = "minimal"

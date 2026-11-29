@@ -1,0 +1,21 @@
+# Prosody de TESTE para o projeto. Roda em qualquer servidor Linux com Docker.
+# Não exponha estas portas para a internet: a config aceita login sem TLS.
+#
+# Subir:          docker compose up -d
+# Criar usuário:  docker compose exec prosody prosodyctl adduser teste1@lumia.test
+# Ver o log:      docker compose logs -f prosody
+services:
+  prosody:
+    image: prosodyim/prosody:13.0
+    container_name: prosody-lumia
+    restart: unless-stopped
+    environment:
+      - TZ=America/Sao_Paulo   # sem isso o log sai em UTC
+    ports:
+      - "5222:5222"   # clientes XMPP (Lumia, Gajim, Dino, xmpp-probe)
+      - "5280:5280"   # HTTP: WebSocket e BOSH (spike C, Converse.js)
+      - "5281:5281"   # HTTPS: cliente web em /web/ e wss://
+    volumes:
+      - ./prosody.cfg.lua:/etc/prosody/prosody.cfg.lua:ro
+      - ./certs:/etc/prosody/certs:ro
+      - ./data:/var/lib/prosody

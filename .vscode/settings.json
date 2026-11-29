@@ -1,0 +1,24 @@
+{
+  // rust-analyzer analisa para o PC (x86_64-pc-windows-msvc). Os alvos UWP sao
+  // Tier 3 e travariam a analise; eles sao compilados pelas tarefas.
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.cargo.allTargets": true,
+  "rust-analyzer.files.exclude": ["third_party", "target"],
+
+  "files.watcherExclude": {
+    "**/target/**": true,
+    "**/third_party/**": true
+  },
+  "search.exclude": {
+    "**/target": true,
+    "**/third_party": true
+  },
+
+  "terminal.integrated.defaultProfile.windows": "PowerShell",
+  "powershell.codeFormatting.preset": "OTBS",
+  "[rust]": {
+    "editor.formatOnSave": true,
+    "editor.defaultFormatter": "rust-lang.rust-analyzer"
+  },
+  "files.encoding": "utf8"
+}

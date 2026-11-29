@@ -1,0 +1,32 @@
+# Stack do Portainer: Prosody de TESTE para o cliente XMPP do Lumia.
+# Portainer > Stacks > Add stack > Web editor > cole este arquivo > Deploy the stack.
+#
+# Os caminhos são absolutos porque o editor web do Portainer não resolve "./".
+# Antes do deploy, /DATA/AppData/prosody-lumia precisa conter:
+#   prosody.cfg.lua         (copiado de server/prosody.cfg.lua)
+#   certs/lumia.test.crt    (certificado autoassinado de teste)
+#   certs/lumia.test.key
+#   data/                   (vazia, com permissão de escrita para o container)
+#
+# Não exponha estas portas para a internet: a config aceita login sem TLS.
+services:
+  prosody:
+    image: prosodyim/prosody:13.0
+    container_name: prosody-lumia
+    restart: unless-stopped
+    environment:
+      - TZ=America/Sao_Paulo   # sem isso o log sai em UTC (3h a mais)
+    ports:
+      - "5222:5222"   # clientes XMPP (Lumia, Gajim, Dino, xmpp-probe)
+      - "5280:5280"   # HTTP: WebSocket e BOSH (spike C, Converse.js)
+      - "5281:5281"   # HTTPS: cliente web em /web/ e wss:// (certificado autoassinado)
+    volumes:
+      - /DATA/AppData/prosody-lumia/prosody.cfg.lua:/etc/prosody/prosody.cfg.lua:ro
+      - /DATA/AppData/prosody-lumia/certs:/etc/prosody/certs:ro
+      - /DATA/AppData/prosody-lumia/data:/var/lib/prosody
+      - /usr/share/zoneinfo/America/Sao_Paulo:/etc/localtime:ro   # fuso mesmo se a imagem não tiver tzdata
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"   # o log em debug cresce rápido
+        max-file: "3"

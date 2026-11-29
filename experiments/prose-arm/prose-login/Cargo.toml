@@ -1,0 +1,27 @@
+[package]
+name = "prose-login"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["Ednelson dos santos"]
+description = "Login no Lumia usando o prose-core-client: o Prose roda no Windows 10 Mobile?"
+publish = false
+# Membro do workspace do Prose (o build.ps1 inclui este caminho nos members),
+# para herdar as dependencias dele e usar o mesmo Cargo.lock.
+workspace = "../../../third_party/prose-core-client"
+
+# O build.ps1 passa dois patches ao cargo: o windows-sys com ARM32
+# (patch-windows-sys.ps1) e o tokio-xmpp sem aws-lc (patch-tokio-xmpp.ps1).
+
+[dependencies]
+lumia-app = { path = "../../../crates/lumia-app" }
+prose-core-client = { path = "../../../third_party/prose-core-client/crates/prose-core-client" }
+prose-xmpp = { path = "../../../third_party/prose-core-client/crates/prose-xmpp" }
+jid = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+# Criptografia do TLS: o mesmo provedor que já funciona no Lumia (xmpp-probe).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "0.0.2-alpha"
+# SQLite compilado junto (o Lumia não tem sqlite3.lib); com SQLITE_OS_WINRT,
+# definido no build.ps1, ele usa só as funções permitidas no UWP.
+libsqlite3-sys = { version = "0.35", features = ["bundled"] }

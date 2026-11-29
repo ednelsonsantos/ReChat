@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifesto do RedstoneChat. $name$, $display$, $exe$, $productid$, $version$ e
+  $arch$ são preenchidos por scripts/package-uwp.ps1. Os ícones vêm de
+  apps/redstone-chat/assets (gerados por make-icons.py).
+-->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         IgnorableNamespaces="uap mp">
+  <Identity Name="$name$" Publisher="CN=XmppRust Test" Version="$version$" ProcessorArchitecture="$arch$" />
+  <mp:PhoneIdentity PhoneProductId="$productid$" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+  <Properties>
+    <DisplayName>$display$</DisplayName>
+    <PublisherDisplayName>Ednelson dos santos</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <!-- 15063 = Windows 10 Mobile 1703, a última versão do Lumia 640 XL. -->
+    <TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.15063.0" MaxVersionTested="10.0.15063.0" />
+    <PackageDependency Name="Microsoft.VCLibs.140.00" MinVersion="14.0.33519.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="pt-BR" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="$exe$" EntryPoint="RedstoneChat.App">
+      <uap:VisualElements DisplayName="$display$" Description="Cliente XMPP para Windows 10 Mobile"
+                          Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
+                          BackgroundColor="#A4122C">
+        <!-- Bloco largo e grande: a live tile mostra a última mensagem neles. -->
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square71x71Logo="Assets\Square71x71Logo.png"
+                         Square310x310Logo="Assets\Square310x310Logo.png" ShortName="RedstoneChat">
+          <uap:ShowNameOnTiles>
+            <uap:ShowOn Tile="square150x150Logo" />
+            <uap:ShowOn Tile="wide310x150Logo" />
+            <uap:ShowOn Tile="square310x310Logo" />
+          </uap:ShowNameOnTiles>
+        </uap:DefaultTile>
+        <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <Capability Name="privateNetworkClientServer" />
+    <!-- Mensagem de voz: o Windows pergunta uma vez se o app pode usar o microfone. -->
+    <DeviceCapability Name="microphone" />
+  </Capabilities>
+</Package>

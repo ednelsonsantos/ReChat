@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MPL-2.0"
+authors = ["Ednelson dos santos"]
+
+# Alvos UWP sao Tier 3 e exigem panic=abort com -Z build-std=std,panic_abort.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

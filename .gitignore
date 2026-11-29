@@ -1,0 +1,20 @@
+/target/
+**/target/
+/third_party/
+/logs/
+*.pfx
+*.cer
+*.appx
+*.msix
+server/data/
+server/certs/
+
+# Chaves dos certificados de teste do S2 (só no PC)
+experiments/socket-broker/certs/*.key
+
+# Chaves das APIs de GIF (GIPHY, KLIPY): nunca no git
+apis-key.txt
+
+# Prints de teste do Lumia (dados pessoais; ficam só na máquina)
+prints-teste/*
+!prints-teste/publicas/

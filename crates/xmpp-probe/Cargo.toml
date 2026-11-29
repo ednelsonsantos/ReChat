@@ -1,0 +1,27 @@
+[package]
+name = "xmpp-probe"
+version = "0.1.0"
+edition.workspace = true
+description = "Spike A: abre TCP com um servidor XMPP, le o stream:features, faz STARTTLS (rustls) e login (SCRAM-SHA-1/PLAIN, bind, ping). Compila em thumbv7a-uwp-windows-msvc."
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# Tudo que estiver aqui precisa compilar com -Z build-std no alvo UWP ARM32.
+# Dependencias novas so depois de testadas no alvo (ver experiments/).
+#
+# TLS: rustls + rustls-rustcrypto (Rust puro) e o unico backend que compila e
+# linka para o Lumia; ring, aws-lc-rs e native-tls falham la
+# (experiments/tls-check/README.md). Sem a feature "tls" o crate so usa a std.
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-rustcrypto", "dep:webpki-roots"]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"], optional = true }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[[bin]]
+name = "xmpp-probe"
+path = "src/main.rs"

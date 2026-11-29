@@ -1,0 +1,2 @@
+Certificados SO PARA TESTES automatizados (cargo test). A chave da CA foi apagada.
+Nao use para nada alem dos testes do xmpp-probe.

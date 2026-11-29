@@ -1,0 +1,17 @@
+[package]
+name = "lumia-app"
+version = "0.1.0"
+edition.workspace = true
+description = "App UWP minimo (sem XAML) que roda o xmpp-probe no Lumia e mostra o resultado."
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# Mesma regra do resto: so dependencias ja testadas em thumbv7a-uwp-windows-msvc.
+# A WinRT e chamada direto pela ABI em src/winrt.rs, sem crates de bindings.
+[dependencies]
+xmpp-probe = { path = "../xmpp-probe" }
+# S2 (broker-check): TLS do rustls sobre o StreamSocket do WinRT, com a mesma
+# criptografia que já roda no Lumia (xmpp-probe).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "0.0.2-alpha"

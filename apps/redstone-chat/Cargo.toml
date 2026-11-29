@@ -1,0 +1,50 @@
+[package]
+name = "redstone-chat"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["Ednelson dos santos"]
+description = "RedstoneChat: cliente XMPP para Windows 10 Mobile (Lumia), com o Prose como motor."
+publish = false
+# Membro do workspace do Prose (scripts/prose/build-prose-app.ps1 inclui este caminho nos
+# members), para herdar as dependências dele e usar o mesmo Cargo.lock.
+workspace = "../../third_party/prose-core-client"
+
+[dependencies]
+lumia-app = { path = "../../crates/lumia-app" }
+prose-core-client = { path = "../../third_party/prose-core-client/crates/prose-core-client", features = ["debug"] }
+prose-xmpp = { path = "../../third_party/prose-core-client/crates/prose-xmpp" }
+jid = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+# Criptografia do TLS: o mesmo provedor que já funciona no Lumia (xmpp-probe).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "0.0.2-alpha"
+# Envio de arquivos (XEP-0363): raízes públicas para o PUT e foto reduzida.
+webpki-roots = "1"
+image = "0.25"
+mime = "0.3"
+# Arquivos cifrados do OMEMO (aesgcm://), as mesmas versões do Prose.
+aes-gcm = "0.10"
+rand = "0.8"
+# SQLite compilado junto, com SQLITE_OS_WINRT (definido no build).
+libsqlite3-sys = { version = "0.35", features = ["bundled"] }
+# Conector próprio (src/connector.rs), para aceitar host e porta manuais.
+tokio-xmpp = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+minidom = { workspace = true }
+xmpp-parsers = { workspace = true }
+serde_json = "1"
+# SASLprep da senha (o tokio-xmpp não faz); já vem no Cargo.lock pelo jid.
+stringprep = "0.1"
+# Figurinhas: sem duplicata na biblioteca (sha256 dos bytes, como o isaCloud).
+sha2 = "0.10"
+# Avisos e erros do Prose (OMEMO, por exemplo) no nosso log.
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+secrecy = { workspace = true }
+anyhow = { workspace = true }
+# Horário das mensagens na hora local.
+chrono = { workspace = true, features = ["clock"] }
+# Vigia: servidor da conta pelo DNS (SRV), como o tokio-xmpp do Prose.
+hickory-resolver = "0.24"

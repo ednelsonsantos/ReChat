@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Depurar xmpp-probe (PC)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/debug/xmpp-probe.exe",
+      "args": ["10.0.0.21", "--domain", "lumia.test", "--starttls", "--raw"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "preLaunchTask": "cargo build (PC)"
+    }
+  ]
+}

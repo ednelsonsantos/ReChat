@@ -1,0 +1,41 @@
+<!doctype html>
+<!--
+  Cliente web de TESTE (Converse.js) para o Prosody de testes.
+  Preferido: https://10.0.0.21:5281/web/ (servido pelo mod_http_files do
+  Prosody a partir de data/www/index.html no servidor). Precisa ser https: o
+  login SCRAM usa a WebCrypto, que o navegador só libera em página segura.
+  Também abre como arquivo local (duplo clique), com armazenamento limitado.
+  WebSocket sem TLS: só na rede de casa e nunca a partir de uma página https.
+  Login: só o nome da conta (teste1 ou teste2); o domínio lumia.test é fixo.
+-->
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Converse - lumia.test</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/converse.js@10.1.6/dist/converse.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/converse.js@10.1.6/dist/converse.min.js" charset="utf-8"></script>
+  <style>html, body { margin: 0; height: 100%; background: #fff; }</style>
+</head>
+<body>
+<script>
+  converse.initialize({
+    view_mode: 'fullscreen',
+    // Servido pelo Prosody (http://10.0.0.21:5280/web/): usa o mesmo host.
+    // Aberto como arquivo local: cai no IP do servidor.
+    websocket_url: location.protocol === 'file:'
+      ? 'ws://10.0.0.21:5280/xmpp-websocket'
+      : (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/xmpp-websocket',
+    // Traduções e outros arquivos vêm do CDN, não do Prosody.
+    assets_path: 'https://cdn.jsdelivr.net/npm/converse.js@10.1.6/dist/',
+    discover_connection_methods: false,
+    locked_domain: 'lumia.test',
+    i18n: 'pt_BR',
+    allow_non_roster_messaging: true,
+    auto_reconnect: true,
+    show_controlbox_by_default: true,
+    loglevel: 'info'    // troque para 'debug' para ver cada stanza no F12 > Console (deixa a página lenta)
+  });
+</script>
+</body>
+</html>

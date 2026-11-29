@@ -1,0 +1,10 @@
+{
+  // O VS Code oferece instalar estas extensoes ao abrir a pasta.
+  "recommendations": [
+    "rust-lang.rust-analyzer",
+    "tamasfe.even-better-toml",
+    "ms-vscode.powershell",
+    "ms-vscode.cpptools",
+    "ms-azuretools.vscode-docker"
+  ]
+}

@@ -1,0 +1,22 @@
+[package]
+name = "tokio-check"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["Ednelson dos santos"]
+description = "Testa no Lumia se o tokio (base do Prose) consegue usar a rede dentro do sandbox do UWP."
+publish = false
+
+# Workspace próprio: o tokio só compila para ARM32 com o windows-sys corrigido
+# (experiments/prose-arm/patch-windows-sys.ps1), que o build.ps1 passa ao cargo.
+[workspace]
+
+[dependencies]
+lumia-app = { path = "../../../crates/lumia-app" }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "io-util"] }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+opt-level = "s"

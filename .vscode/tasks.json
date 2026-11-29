@@ -1,0 +1,207 @@
+{
+  // Rode pelo menu Terminal > Run Task... (ou Ctrl+Shift+P > "Tasks: Run Task").
+  "version": "2.0.0",
+  "inputs": [
+    {
+      "id": "host",
+      "type": "promptString",
+      "description": "Host do servidor XMPP (IP do servidor de testes ou servidor publico)",
+      "default": "10.0.0.21"
+    },
+    {
+      "id": "domain",
+      "type": "promptString",
+      "description": "Dominio XMPP (parte depois do @)",
+      "default": "lumia.test"
+    },
+    {
+      "id": "uwpTarget",
+      "type": "pickString",
+      "description": "Alvo UWP",
+      "options": ["thumbv7a", "i686", "x86_64"],
+      "default": "thumbv7a"
+    },
+    {
+      "id": "user",
+      "type": "promptString",
+      "description": "Usuario XMPP (JID completo)",
+      "default": "teste1@lumia.test"
+    },
+    {
+      // password: true esconde o que e digitado; a senha vai pela variavel
+      // XMPP_PASSWORD, nunca pela linha de comando.
+      "id": "password",
+      "type": "promptString",
+      "description": "Senha da conta",
+      "password": true
+    },
+    {
+      "id": "sendTo",
+      "type": "promptString",
+      "description": "Enviar mensagem para (JID)",
+      "default": "teste2@lumia.test"
+    },
+    {
+      "id": "message",
+      "type": "promptString",
+      "description": "Texto da mensagem",
+      "default": "Oi! Mensagem enviada pelo xmpp-probe (codigo do Lumia)."
+    },
+    {
+      "id": "isacloudUser",
+      "type": "promptString",
+      "description": "Conta no isacloud.im",
+      "default": "voce2@exemplo.org"
+    },
+    {
+      "id": "publicHost",
+      "type": "promptString",
+      "description": "Servidor XMPP (host do registro SRV; geralmente o próprio domínio)",
+      "default": "exemplo.net"
+    },
+    {
+      "id": "publicUser",
+      "type": "promptString",
+      "description": "Conta XMPP completa",
+      "default": "voce@exemplo.net"
+    },
+    {
+      "id": "listenSeconds",
+      "type": "promptString",
+      "description": "Quantos segundos ficar online",
+      "default": "60"
+    }
+  ],
+  "tasks": [
+    {
+      "label": "1. Instalar dependencias (setup)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/setup.ps1"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "2. Verificar ambiente",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/check-env.ps1"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "3. Testes (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": ["test"],
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "4. Sondar servidor XMPP (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": ["run", "-p", "xmpp-probe", "--", "${input:host}", "--domain", "${input:domain}", "--starttls"],
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "5. Compilar probe para UWP (Lumia = thumbv7a)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/build-uwp.ps1", "-Target", "${input:uwpTarget}"],
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "6. Testar Prose no alvo do Lumia",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/check-prose.ps1", "-Target", "${input:uwpTarget}"],
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "7. Login XMPP (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "run", "-q", "-p", "xmpp-probe", "--", "${input:host}", "--user", "${input:user}",
+        "--ca", "${workspaceFolder}/server/certs/lumia-test-ca.crt"
+      ],
+      "options": { "env": { "XMPP_PASSWORD": "${input:password}" } },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "8. Login e enviar mensagem (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "run", "-q", "-p", "xmpp-probe", "--", "${input:host}", "--user", "${input:user}",
+        "--ca", "${workspaceFolder}/server/certs/lumia-test-ca.crt",
+        "--send-to", "${input:sendTo}", "--message", "${input:message}"
+      ],
+      "options": { "env": { "XMPP_PASSWORD": "${input:password}" } },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "9. Ficar online e receber mensagens (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "run", "-q", "-p", "xmpp-probe", "--", "${input:host}", "--user", "${input:user}",
+        "--ca", "${workspaceFolder}/server/certs/lumia-test-ca.crt",
+        "--listen", "${input:listenSeconds}"
+      ],
+      "options": { "env": { "XMPP_PASSWORD": "${input:password}" } },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      // Servidor público: o host real vem do registro SRV de isacloud.im
+      // (_xmpp-client._tcp -> im.isacloud.cc:5222). Sem --ca: raízes públicas.
+      "label": "10. Login no isacloud.im e ficar online (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "run", "-q", "-p", "xmpp-probe", "--", "im.isacloud.cc", "--user", "${input:isacloudUser}",
+        "--listen", "${input:listenSeconds}"
+      ],
+      "options": { "env": { "XMPP_PASSWORD": "${input:password}" } },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      // Qualquer servidor público (raízes públicas). Para isacloud.im o host é im.isacloud.cc.
+      "label": "11. Login em servidor público e ficar online (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "run", "-q", "-p", "xmpp-probe", "--", "${input:publicHost}", "--user", "${input:publicUser}",
+        "--listen", "${input:listenSeconds}"
+      ],
+      "options": { "env": { "XMPP_PASSWORD": "${input:password}" } },
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      // O app: compila com o Prose para ARM32 e gera o .appx assinado.
+      "label": "12. Empacotar RedstoneChat (Lumia)",
+      "type": "shell",
+      "command": "powershell",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/scripts/package-uwp.ps1", "-App", "redstone-chat"],
+      "problemMatcher": ["$rustc"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true }
+    },
+    {
+      "label": "cargo build (PC)",
+      "type": "shell",
+      "command": "cargo",
+      "args": ["build", "-p", "xmpp-probe"],
+      "problemMatcher": ["$rustc"]
+    }
+  ]
+}

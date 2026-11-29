@@ -1,0 +1,11 @@
+# Atalhos de cargo. Para os alvos UWP, prefira as tarefas do VS Code ou
+# scripts/build-uwp.ps1: eles carregam o ambiente do MSVC com o SDK 22621
+# (o SDK 26100 nao tem mais bibliotecas ARM32).
+[alias]
+# Testes e build normais no PC (x86_64-pc-windows-msvc)
+probe = "run -p xmpp-probe --"
+
+# Builds UWP (precisam do ambiente do MSVC carregado antes)
+uwp-arm = "build -Z build-std=std,panic_abort --target thumbv7a-uwp-windows-msvc"
+uwp-x86 = "build -Z build-std=std,panic_abort --target i686-uwp-windows-msvc"
+uwp-x64 = "build -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc"
