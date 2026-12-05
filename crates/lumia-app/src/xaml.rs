@@ -1301,6 +1301,57 @@ pub fn start_timer(interval: std::time::Duration, tick: fn(Ptr)) -> Result<()> {
     Ok(())
 }
 
+static SUSPENDING: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// O deferral da suspensão é ágil: pode ser completado em outra thread.
+struct SuspendingDeferral(ComPtr);
+unsafe impl Send for SuspendingDeferral {}
+
+/// Antes de o Windows suspender o app, `busy` diz se ainda há o que terminar.
+/// Se há, o app pede tempo e olha de novo a cada 100 ms, por no máximo `limit`
+/// (o Windows dá uns 5 s; passar disso fecharia o app).
+pub fn on_suspending(busy: fn() -> bool, limit: std::time::Duration) -> Result<()> {
+    const IID_IAPPLICATION: GUID = GUID::from_u128(0x74b861a1_7487_46a9_9a6e_c78b512726c5);
+    const IAPPLICATION_ADD_SUSPENDING: usize = 13;
+    const IID_ISUSPENDINGEVENTHANDLER: GUID = GUID::from_u128(0x23429465_e36a_40e2_b139_a4704602a6e1);
+    static LIMIT: OnceLock<std::time::Duration> = OnceLock::new();
+    fn suspending(args: Ptr) {
+        const IID_ISUSPENDINGEVENTARGS: GUID = GUID::from_u128(0x96061c05_2dba_4d08_b0bd_2b30a131c6aa);
+        let (Some(busy), Some(limit)) = (SUSPENDING.get().copied(), LIMIT.get().copied()) else { return };
+        if args.is_null() || !busy() {
+            return;
+        }
+        // `args` é emprestado: não pode ser liberado aqui.
+        let args = std::mem::ManuallyDrop::new(ComPtr(args));
+        let deferral = args
+            .cast(&IID_ISUSPENDINGEVENTARGS, "ISuspendingEventArgs")
+            .and_then(|a| a.get_ptr(6, "SuspendingOperation"))
+            .and_then(|o| o.get_ptr(6, "SuspendingOperation.GetDeferral"));
+        let Ok(deferral) = deferral else { return };
+        let deferral = SuspendingDeferral(deferral);
+        let wait = move || {
+            let deferral = deferral;
+            let start = std::time::Instant::now();
+            while busy() && start.elapsed() < limit {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let complete: extern "system" fn(Ptr) -> HRESULT = unsafe { std::mem::transmute(deferral.0.slot(6)) };
+            let _ = complete(deferral.0 .0);
+        };
+        // Sem thread, o deferral é liberado e o Windows segue com a suspensão.
+        let _ = std::thread::Builder::new().name("suspensao".into()).spawn(wait);
+    }
+    let _ = SUSPENDING.set(busy);
+    let _ = LIMIT.set(limit);
+    let instance = APP_INSTANCE.load(Ordering::SeqCst);
+    if instance.is_null() {
+        return Err(Error { hr: E_POINTER, what: "on_suspending: sem Application" });
+    }
+    let app = std::mem::ManuallyDrop::new(ComPtr(instance));
+    let app = app.cast(&IID_IAPPLICATION, "IApplication")?;
+    subscribe(&app, IAPPLICATION_ADD_SUSPENDING, IID_ISUSPENDINGEVENTHANDLER, suspending, "Application.Suspending")
+}
+
 /// Quanto o ScrollViewer já rolou e o máximo que pode rolar.
 pub fn scroll_position(scroll_viewer: &ComPtr) -> Result<(f64, f64)> {
     const IID_ISCROLLVIEWER: GUID = GUID::from_u128(0x64e9be00_4dc1_493d_abe7_cbd3c577490d);

@@ -403,6 +403,7 @@ impl ProseSession {
     /// Windows pode suspendê-lo a qualquer momento; a despedida segue sozinha).
     pub fn stop_detached(mut self) {
         self.ask_to_stop();
+        LEAVING.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(self.thread.take());
     }
 
@@ -418,6 +419,32 @@ impl Drop for ProseSession {
     fn drop(&mut self) {
         self.quit();
     }
+}
+
+/// Sessões rodando agora, e se a saída da tela já pediu o fim delas.
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Conta a sessão enquanto ela roda (também se sair por erro).
+struct Running;
+
+impl Running {
+    fn new() -> Self {
+        RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LEAVING.store(false, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A saída da tela pediu o fim da conexão e ele ainda não aconteceu.
+pub fn still_leaving() -> bool {
+    LEAVING.load(std::sync::atomic::Ordering::SeqCst) && RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// Repassa os avisos do Prose para o laço da sessão.
@@ -458,6 +485,7 @@ fn run(
         }
     }
     let Some(rt) = RUNTIME.get() else { return };
+    let _running = Running::new();
     let (reason, auth_failed) = rt.block_on(session(jid, password, dir, server, &events, commands, stop));
     let _ = events.send(Event::Offline { reason, auth_failed });
 }
@@ -607,6 +635,14 @@ fn changes_something(command: &Command) -> bool {
     )
 }
 
+/// Mensagem nossa, marcada sem cifra, logo depois de um envio daqui para a
+/// mesma conversa: é a cópia que o Prose grava do que este aparelho mandou.
+/// Uma nossa vinda de outro aparelho chega com a marca certa (ela passa pela
+/// decifração). O prazo cobre o envio de um arquivo grande no Lumia.
+fn own_send(line: &Line, sent: Option<&std::time::Instant>) -> bool {
+    line.mine && !line.encrypted && sent.is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+}
+
 /// Fim pedido durante a carga inicial: o laço ainda não lê os comandos, e a
 /// conexão ficava viva até a carga acabar (10 a 16 s). A carga para entre uma
 /// etapa (ou conversa) e outra, e NUNCA fecha a conexão no meio de uma: sem
@@ -738,6 +774,8 @@ async fn session(
     };
     sync_sidebar(&client, &me, &mut rooms, &mut seen, &saved, &mut shown, &emit).await;
     let mut status_text = StatusText::default();
+    // Envio recente feito daqui, por conversa (ver `own_send`).
+    let mut sending: HashMap<String, std::time::Instant> = HashMap::new();
     if asked_to_stop(&stop) {
         leave(&client, &leaving).await;
         return left();
@@ -822,7 +860,13 @@ async fn session(
                                         continue;
                                     }
                                     let mut line = to_line(m, &me, nick.as_deref());
-                                    if nick.is_none() && !line.body.is_empty() {
+                                    if own_send(&line, sending.get(&peer)) {
+                                        // O Prose grava o que este aparelho manda sem a marca
+                                        // de cifrada, mesmo indo com OMEMO: vale o cadeado de
+                                        // agora, e ele não muda (visto no log de 04/12: cada
+                                        // envio com o cadeado ligado o desligava).
+                                        line.encrypted = room.to_generic_room().encryption_enabled();
+                                    } else if nick.is_none() && !line.body.is_empty() {
                                         follow = Some(line.encrypted);
                                     }
                                     mark_sticker(&mut line, &me, &room_key(&room)).await;
@@ -872,6 +916,7 @@ async fn session(
                     return ("saiu".into(), false);
                 }
                 Some(Command::Send { to, body, encrypt_new }) => {
+                    sending.insert(to.clone(), std::time::Instant::now());
                     let was_new = !rooms.contains_key(&to);
                     if let Err(e) = send(&client, &mut rooms, &to, body, encrypt_new).await {
                         emit(Event::Notice(format!("nao enviei para {to}: {e}")));
@@ -1001,6 +1046,7 @@ async fn session(
                     }
                 }
                 Some(Command::SendFile { to, path, encrypt_new, sticker }) => {
+                    sending.insert(to.clone(), std::time::Instant::now());
                     match send_file(&client, &mut rooms, &to, &path, encrypt_new, sticker).await {
                         Ok(_) if sticker => { emit(Event::Notice("figurinha enviada".into())); }
                         Ok(name) => { emit(Event::Notice(format!("{name} enviado"))); }
@@ -1891,3 +1937,39 @@ mod stop_tests {
         assert!(matches!(rx.recv().await, Some(Command::Quit)));
     }
 }
+
+#[cfg(test)]
+mod own_send_tests {
+    use super::*;
+
+    fn line(mine: bool, encrypted: bool) -> Line {
+        Line {
+            mine,
+            body: "oi".into(),
+            stamp: 0,
+            author: None,
+            encrypted,
+            id: "1".into(),
+            reactions: Vec::new(),
+            reply: None,
+            sticker: false,
+            delivered: false,
+            read: false,
+            edited: false,
+        }
+    }
+
+    #[test]
+    fn envio_daqui_nao_desliga_o_cadeado() {
+        let now = std::time::Instant::now();
+        assert!(own_send(&line(true, false), Some(&now)));
+        // Sem envio daqui: é de outro aparelho nosso, sem cifra (o cadeado segue).
+        assert!(!own_send(&line(true, false), None));
+        // Do contato, ou já marcada como cifrada: nada muda.
+        assert!(!own_send(&line(false, false), Some(&now)));
+        assert!(!own_send(&line(true, true), Some(&now)));
+        let old = now.checked_sub(Duration::from_secs(300)).unwrap_or(now);
+        assert!(old == now || !own_send(&line(true, false), Some(&old)));
+    }
+}
+

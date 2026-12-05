@@ -202,7 +202,7 @@ Várias contas só aparecem em aparelhos com 1 GB de memória ou mais (como o Lu
 | **Criptografia OMEMO** | Liga ou desliga o padrão; impressão digital deste aparelho. |
 | **Conversas** | **Avisar quando eu ler** (✓✓ azul para quem mandou) e **Prévia de links**. |
 | **Conexão com o app fechado** | Desligado (recomendado): ao sair da tela, só a vigia fica ligada. Ligado: o app continua conectado e gasta mais bateria. |
-| **Avisos das salas com o app fechado** | Padrão das salas: só menções, todas ou nenhum. |
+| **Avisos das salas com o app fechado** | Padrão das salas (só menções, todas ou nenhum), **Desligar em todas** e **Ligar em todas**, e a lista de cada sala: toque para trocar. |
 | **Bloqueados** | Lista de quem você bloqueou. |
 | **Sobre o RedstoneChat** | Versão instalada, novidades dela e **Ver o changelog**, que abre dentro do app. |
 

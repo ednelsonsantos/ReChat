@@ -417,12 +417,25 @@ const PAGE: &str = r##"
 
         <TextBlock Text="Avisos das salas com o app fechado" FontSize="20" Foreground="White" Margin="0,28,0,0"/>
         <TextBlock FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="0,2,0,0"
-                   Text="Vale para as salas em que você não escolheu outra opção (toque no nome da sala, no topo da conversa). Cada sala acompanhada faz a vigia baixar a lista de participantes a cada reconexão; em salas grandes, escolher Nenhum economiza bateria e dados."/>
-        <ComboBox x:Name="SettingsRoomAlerts" HorizontalAlignment="Stretch" Margin="0,8,0,0">
+                   Text="Cada sala acompanhada faz a vigia baixar a lista de participantes a cada reconexão (umas 50 por dia): em salas grandes, Nenhum economiza dados e bateria."/>
+        <TextBlock Text="Padrão das salas" FontSize="15" Foreground="White" Margin="0,12,0,0"/>
+        <ComboBox x:Name="SettingsRoomAlerts" HorizontalAlignment="Stretch" Margin="0,6,0,0">
           <ComboBoxItem Content="Só quando citam meu apelido"/>
           <ComboBoxItem Content="Todas as mensagens"/>
           <ComboBoxItem Content="Nenhum (a vigia não entra nas salas)"/>
         </ComboBox>
+        <Grid Margin="0,10,0,0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Button x:Name="RoomAlertsOff" Content="Desligar em todas" HorizontalAlignment="Stretch" Margin="0,0,4,0"
+                  AllowFocusOnInteraction="False"/>
+          <Button x:Name="RoomAlertsOn" Grid.Column="1" Content="Ligar em todas" HorizontalAlignment="Stretch" Margin="4,0,0,0"
+                  AllowFocusOnInteraction="False"/>
+        </Grid>
+        <TextBlock FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="0,6,0,0"
+                   Text="Desligar em todas: padrão Nenhum. Ligar em todas: padrão só quando citam meu apelido. Os dois apagam as escolhas de cada sala."/>
+        <TextBlock Text="Cada sala (toque para trocar)" FontSize="15" Foreground="White" Margin="0,14,0,0"/>
+        <ListView x:Name="SettingsRoomList" SelectionMode="Single" Margin="0,4,0,0"
+                  ScrollViewer.VerticalScrollMode="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled"/>
 
         <TextBlock Text="Bloqueados" FontSize="20" Foreground="White" Margin="0,28,0,0"/>
         <TextBlock FontSize="13" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="0,2,0,0"
@@ -1022,6 +1035,7 @@ struct Ui {
     account_time: ComPtr,
     account_omemo: ComPtr,
     settings_room_alerts: ComPtr,
+    settings_room_list: ComPtr,
 }
 
 /// Item de uma conversa: mensagem ou aviso do sistema.
@@ -1180,6 +1194,11 @@ fn build_ui() -> winrt::Result<()> {
     if let Some(e) = xaml::last_layout_error() {
         log(&format!("ajuste da tela: {e}"));
     }
+    // Saiu da tela durante a carga: o Windows espera a conexão fechar antes de
+    // suspender o app (visto no log 31: ela ficou aberta até a volta, 22 s depois).
+    if let Err(e) = xaml::on_suspending(session::still_leaving, Duration::from_secs(4)) {
+        log(&format!("suspensão: {e}"));
+    }
     if let Err(e) = xaml::on_window_events(on_window_activated, visibility_changed) {
         log(&format!("eventos da janela: {e}"));
     }
@@ -1305,6 +1324,7 @@ fn build_ui() -> winrt::Result<()> {
         account_time: find("AccountTime")?,
         account_omemo: find("AccountOmemo")?,
         settings_room_alerts: find("SettingsRoomAlerts")?,
+        settings_room_list: find("SettingsRoomList")?,
     };
     xaml::on_click(&find("LoginConnect")?, on_login)?;
     xaml::on_click(&find("LoginCancel")?, cancel_add_account)?;
@@ -1446,6 +1466,9 @@ fn build_ui() -> winrt::Result<()> {
     };
     xaml::set_selected_index(&ui.settings_room_alerts, alerts_index)?;
     xaml::on_selection_changed(&ui.settings_room_alerts, on_room_alerts_default)?;
+    xaml::on_selection_changed(&ui.settings_room_list, on_settings_room_selected)?;
+    xaml::on_click(&find("RoomAlertsOff")?, || set_all_room_alerts(Alerts::None))?;
+    xaml::on_click(&find("RoomAlertsOn")?, || set_all_room_alerts(Alerts::Mentions))?;
     xaml::on_selection_changed(&ui.account_status, on_account_status)?;
     xaml::on_toggled(&ui.settings_omemo, || {
         let on = STATE.with(|s| s.borrow().ui.as_ref().and_then(|ui| xaml::toggle_is_on(&ui.settings_omemo).ok()));
@@ -1560,16 +1583,121 @@ fn default_room_alerts() -> Alerts {
 
 /// Lista das configurações: muda o padrão dos avisos das salas.
 fn on_room_alerts_default() {
-    let index = STATE.with(|s| s.borrow().ui.as_ref().and_then(|ui| xaml::selected_index(&ui.settings_room_alerts).ok()));
+    let index = STATE.with(|s| s.try_borrow().ok()?.ui.as_ref().and_then(|ui| xaml::selected_index(&ui.settings_room_alerts).ok()));
     let alerts = match index {
         Some(0) => Alerts::Mentions,
         Some(1) => Alerts::All,
         Some(2) => Alerts::None,
         _ => return,
     };
+    if default_room_alerts() == alerts {
+        return;
+    }
     save_value("room_alerts", alerts.as_str());
     save_vigia_rooms();
     refresh_lists();
+    refresh_settings_rooms();
+}
+
+fn alerts_text(alerts: Alerts) -> &'static str {
+    match alerts {
+        Alerts::Mentions => "só quando citam meu apelido",
+        Alerts::All => "todas as mensagens",
+        Alerts::None => "nenhum",
+    }
+}
+
+thread_local! {
+    /// Salas na lista das configurações, na ordem mostrada.
+    static SETTINGS_ROOMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lista das configurações: cada sala, com os avisos dela.
+fn refresh_settings_rooms() {
+    let own = load_alerts();
+    let mut rooms: Vec<(String, String)> =
+        STATE.with(|s| s.try_borrow().map(|s| s.rooms.iter().map(|r| r.jid.clone()).collect::<Vec<_>>()).unwrap_or_default())
+            .into_iter()
+            .map(|jid| (display_name(&jid), jid))
+            .collect();
+    rooms.sort_by_key(|(name, _)| name.to_lowercase());
+    let items: Vec<String> = if rooms.is_empty() {
+        vec![format!(r##"<TextBlock {XMLNS} Text="As salas aparecem aqui depois de conectar." FontSize="13" Foreground="#A0A0A0"/>"##)]
+    } else {
+        rooms
+            .iter()
+            .map(|(name, jid)| {
+                let (alerts, from) = match own.get(jid) {
+                    Some(a) => (*a, ""),
+                    None => (default_room_alerts(), " (padrão)"),
+                };
+                let color = if alerts == Alerts::None { "#808080" } else { "#E8566E" };
+                format!(
+                    r##"<StackPanel {XMLNS} Padding="0,6,0,6">
+                         <TextBlock Text="{}" FontSize="15" Foreground="White" TextTrimming="CharacterEllipsis"/>
+                         <TextBlock Text="{}" FontSize="12" Foreground="{color}"/>
+                       </StackPanel>"##,
+                    escape(name),
+                    escape(&format!("Avisos: {}{from}", alerts_text(alerts)))
+                )
+            })
+            .collect()
+    };
+    SETTINGS_ROOMS.with(|r| *r.borrow_mut() = rooms.into_iter().map(|(_, jid)| jid).collect());
+    // Emprestado só para ler: o evento de seleção também só lê.
+    let result = STATE.with(|s| {
+        let s = s.try_borrow().ok()?;
+        Some(xaml::set_list_elements(&s.ui.as_ref()?.settings_room_list, &items))
+    });
+    if let Some(Err(e)) = result {
+        log(&format!("avisos das salas: {e}"));
+    }
+}
+
+/// Toque numa sala da lista: troca entre menções, todas e nenhum.
+fn on_settings_room_selected() {
+    let jid = STATE.with(|s| {
+        let s = s.try_borrow().ok()?;
+        let list = &s.ui.as_ref()?.settings_room_list;
+        let index = usize::try_from(xaml::selected_index(list).ok()?).ok()?;
+        let jid = SETTINGS_ROOMS.with(|r| r.borrow().get(index).cloned())?;
+        let _ = xaml::set_selected_index(list, -1);
+        Some(jid)
+    });
+    let Some(jid) = jid else { return };
+    let next = match room_alerts(&jid) {
+        Alerts::Mentions => Alerts::All,
+        Alerts::All => Alerts::None,
+        Alerts::None => Alerts::Mentions,
+    };
+    set_room_alerts(&jid, next);
+    refresh_lists();
+    refresh_settings_rooms();
+}
+
+/// Desligar ou ligar em todas: muda o padrão e apaga as escolhas de cada sala.
+fn set_all_room_alerts(alerts: Alerts) {
+    if let Err(e) = std::fs::remove_file(alerts_file()) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log(&format!("salas-avisos.txt: {e}"));
+        }
+    }
+    save_value("room_alerts", alerts.as_str());
+    log(&format!("avisos das salas: {} em todas", alerts_text(alerts)));
+    save_vigia_rooms();
+    refresh_lists();
+    let index = match alerts {
+        Alerts::Mentions => 0,
+        Alerts::All => 1,
+        Alerts::None => 2,
+    };
+    // Dispara on_room_alerts_default, que não faz nada: o padrão já é esse.
+    STATE.with(|s| {
+        if let Some(ui) = s.try_borrow().ok().as_ref().and_then(|s| s.ui.as_ref()) {
+            let _ = xaml::set_selected_index(&ui.settings_room_alerts, index);
+        }
+    });
+    refresh_settings_rooms();
 }
 
 fn set_room_alerts(jid: &str, alerts: Alerts) {
@@ -4273,6 +4401,7 @@ fn show_settings() {
             let _ = xaml::set_visible(&ui.settings_view, true);
         }
     });
+    refresh_settings_rooms();
 }
 
 /// Botão voltar do aparelho: fecha a conversa, as configurações ou o painel
@@ -6636,11 +6765,7 @@ fn alerts_label(peer: &str) -> String {
         Some(a) => (a, true),
         None => (default_room_alerts(), false),
     };
-    let text = match what {
-        Alerts::Mentions => "só quando citam meu apelido",
-        Alerts::All => "todas as mensagens",
-        Alerts::None => "nenhum",
-    };
+    let text = alerts_text(what);
     let from = if own { "" } else { " (padrão)" };
     format!("\u{1F514} Avisos desta sala: {text}{from}\nToque para mudar")
 }

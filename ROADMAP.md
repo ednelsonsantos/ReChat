@@ -156,6 +156,8 @@ Juick, Hamster, whiteboard, OTR, tictactoe, temas e teclado.
 
 ### Para o futuro: chaves GIPHY e KLIPY fora do pacote
 
+As chaves que saíram no primeiro appx público foram revogadas em 2026-11-29.
+
 O pacote público já sai sem chaves e sem busca de GIF
 (`scripts\package-uwp.ps1 -Publico`). Para ele ter GIF de novo:
 
