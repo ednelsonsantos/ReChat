@@ -189,7 +189,7 @@ fn login_watcher(jid: &str, password: &str, host: &str, task: GUID) -> bool {
         port: 5222,
         resource: "BrokerCheck-vigia".into(),
     };
-    match watcher::connect(&cfg, task) {
+    match watcher::connect(&cfg, task, false) {
         Ok(w) => {
             for s in &w.steps {
                 log(&format!("vigia: {s}"));

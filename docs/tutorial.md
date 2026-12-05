@@ -214,6 +214,8 @@ Com as notificações ligadas, uma segunda conexão, a **vigia** (`RedstoneChat-
 - Tocar no aviso ou no bloco abre a conversa.
 - Mensagens de desconhecidos não avisam: ficam em CONVITES.
 - Em salas grandes, escolher **Nenhum** nos avisos economiza bateria e dados, porque a vigia nem entra nelas.
+- O Windows fecha a conexão da vigia de tempos em tempos (a cada 7 a 25 minutos), e ela volta sozinha. Se o servidor permite (XEP-0198, como o xmpp.social.br e o isacloud.im), ela **retoma a sessão**: não entra de novo nas salas, e a volta gasta poucos KB em vez de uns 220 KB.
+- Mensagens que chegaram com o celular sem rede (modo avião, sem sinal) avisam quando a rede volta, uma vez cada. O servidor guarda a sessão por até 24 h; nesse tempo a conta pode aparecer online para os contatos.
 
 O Windows pode pedir para permitir o RedstoneChat em segundo plano. Deixe sempre permitido.
 

@@ -11,7 +11,7 @@
 //! (`ClientEvent`) pelo delegate; a sessão busca o que mudou (mensagens novas,
 //! contatos, pedidos de presença) e traduz para `Event`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -759,6 +759,9 @@ async fn session(
     // foto; ela sumia do painel até ser trocada de novo.
     let own_photo = own_photo(&client, &me.to_string(), &dir.join("Conta")).await;
     send_account(&client, &emit, &mut last_account, &own_photo).await;
+    // Conversas e salas que ainda vão carregar o histórico, uma por volta do
+    // laço: entre uma e outra, o que a pessoa pede (enviar, reagir) é atendido.
+    let mut pending: VecDeque<(String, RoomEnvelope)> = VecDeque::new();
     let mut shown = Shown { photo_dir: dir.join("Salas"), stop: stop.clone(), ..Shown::default() };
     // Avisos de sala (alguém entrou, saiu, mudou o status...) chegam aos montes;
     // marcam `dirty` e a releitura acontece no máximo a cada SIDEBAR_EVERY.
@@ -772,7 +775,7 @@ async fn session(
             HashMap::new()
         }
     };
-    sync_sidebar(&client, &me, &mut rooms, &mut seen, &saved, &mut shown, &emit).await;
+    sync_sidebar(&client, &mut rooms, &mut pending, &saved, &mut shown, &emit).await;
     let mut status_text = StatusText::default();
     // Envio recente feito daqui, por conversa (ver `own_send`).
     let mut sending: HashMap<String, std::time::Instant> = HashMap::new();
@@ -801,6 +804,11 @@ async fn session(
     }
     loop {
         tokio::select! {
+            // Em ordem: os avisos do Prose, a lista de salas, o que a pessoa
+            // pede e, só sem nada disso, o histórico da próxima conversa da fila
+            // (antes, a fila inteira vinha antes de tudo: ~80 s numa conta com
+            // uma sala de servidor que não responde, e a reação esperava).
+            biased;
             ev = prose_rx.recv() => {
                 let Some(ev) = ev else { return ("o Prose parou".into(), false) };
                 crate::log(&format!("prose: {}", format!("{ev:?}").split(['(', '{', ' ']).next().unwrap_or("?")));
@@ -906,7 +914,7 @@ async fn session(
             }
             _ = tick.tick(), if dirty => {
                 dirty = false;
-                sync_sidebar(&client, &me, &mut rooms, &mut seen, &saved, &mut shown, &emit).await;
+                sync_sidebar(&client, &mut rooms, &mut pending, &saved, &mut shown, &emit).await;
                 // Salas em que acabamos de entrar: o Prose entrou sem a mensagem.
                 status_text.send(&client, false).await;
             }
@@ -1157,7 +1165,7 @@ async fn session(
                             if let Err(e) = kept {
                                 emit(Event::Notice(format!("lista de salas salvas: {e}")));
                             }
-                            sync_sidebar(&client, &me, &mut rooms, &mut seen, &saved, &mut shown, &emit).await;
+                            sync_sidebar(&client, &mut rooms, &mut pending, &saved, &mut shown, &emit).await;
                         }
                         Err(e) => { emit(Event::RoomNotice(format!("Não saí de {jid}: {e}"))); }
                     }
@@ -1209,6 +1217,11 @@ async fn session(
                         Ok(()) => format!("pedido enviado: {jid} precisa aceitar para voce ver quando esta online"),
                         Err(e) => format!("pedido para {jid} nao foi enviado: {e}"),
                     }));
+                }
+            },
+            _ = std::future::ready(()), if !pending.is_empty() => {
+                if let Some((peer, room)) = pending.pop_front() {
+                    load_history(&me, &peer, &room, &mut seen, &emit).await;
                 }
             }
         }
@@ -1525,9 +1538,8 @@ async fn forget_room(client: &Client, saved: &mut HashMap<String, Conference>, j
 /// depois, só as novas, como uma sala em que acabou de entrar).
 async fn sync_sidebar(
     client: &Client,
-    me: &UserId,
     rooms: &mut HashMap<String, RoomEnvelope>,
-    seen: &mut HashSet<String>,
+    pending: &mut VecDeque<(String, RoomEnvelope)>,
     saved: &HashMap<String, Conference>,
     shown: &mut Shown,
     emit: &impl Fn(Event) -> bool,
@@ -1592,40 +1604,18 @@ async fn sync_sidebar(
         emit(Event::Rooms(groups));
     }
     let all: Vec<String> = items.iter().map(|i| i.room.to_generic_room().jid().to_string()).collect();
+    // Conversas novas vão para a fila do histórico: as particulares primeiro.
+    let mut fresh: Vec<(String, RoomEnvelope)> = Vec::new();
     for item in items {
-        let generic = item.room.to_generic_room();
-        let peer = generic.jid().to_string();
+        let peer = item.room.to_generic_room().jid().to_string();
         if rooms.contains_key(&peer) {
             continue;
         }
-        if asked_to_stop(&shown.stop) {
-            return;
-        }
-        let nick = own_nick(&item.room);
         rooms.insert(peer.clone(), item.room.clone());
-        match generic.load_latest_messages().await {
-            Ok(set) => {
-                let skip = set.messages.len().saturating_sub(HISTORY);
-                let mut messages: Vec<Line> = set
-                    .messages
-                    .into_iter()
-                    .skip(skip)
-                    .filter(|m| seen.insert(format!("{:?}", m.id)))
-                    .map(|m| to_line(m, me, nick.as_deref()))
-                    .collect();
-                let key = room_key(&item.room);
-                for line in &mut messages {
-                    mark_sticker(line, me, &key).await;
-                }
-                if !messages.is_empty() {
-                    emit(Event::History { peer, messages });
-                }
-            }
-            Err(e) => {
-                emit(Event::Notice(format!("historico de {peer}: {e:?}")));
-            }
-        }
+        fresh.push((peer, item.room));
     }
+    fresh.sort_by_key(|(_, room)| !matches!(room, RoomEnvelope::DirectMessage(_)));
+    pending.extend(fresh);
     // OMEMO por padrão, como o Conversations: conversa particular ainda não
     // decidida (nova, chegou de alguém ou já existia) e com OMEMO desligado
     // ganha o OMEMO, se o contato publica aparelhos. Mexer no cadeado decide.
@@ -1662,6 +1652,41 @@ async fn sync_sidebar(
         })
         .collect();
     emit_encryption(rooms, changed, emit);
+}
+
+/// Quanto esperar o histórico de uma conversa (uma sala de servidor que não
+/// responde segurava a fila inteira; visto no log de 05/12: 22 s numa só).
+/// Desistir no meio não perde mensagem cifrada: a chave fica guardada no
+/// momento em que abre (omemo_keys.rs).
+const HISTORY_WAIT: Duration = Duration::from_secs(15);
+
+/// Histórico de uma conversa da fila, para a tela.
+async fn load_history(me: &UserId, peer: &str, room: &RoomEnvelope, seen: &mut HashSet<String>, emit: &impl Fn(Event) -> bool) {
+    let nick = own_nick(room);
+    let generic = room.to_generic_room();
+    match tokio::time::timeout(HISTORY_WAIT, generic.load_latest_messages()).await {
+        Ok(Ok(set)) => {
+            let skip = set.messages.len().saturating_sub(HISTORY);
+            let mut messages: Vec<Line> = set
+                .messages
+                .into_iter()
+                .skip(skip)
+                .filter(|m| seen.insert(format!("{:?}", m.id)))
+                .map(|m| to_line(m, me, nick.as_deref()))
+                .collect();
+            let key = room_key(room);
+            for line in &mut messages {
+                mark_sticker(line, me, &key).await;
+            }
+            if !messages.is_empty() {
+                emit(Event::History { peer: peer.to_string(), messages });
+            }
+        }
+        Ok(Err(e)) => {
+            emit(Event::Notice(format!("historico de {peer}: {e:?}")));
+        }
+        Err(_) => crate::log(&format!("histórico de {peer}: sem resposta em {} s, segue sem ele", HISTORY_WAIT.as_secs())),
+    }
 }
 
 /// Avisa a tela do OMEMO (ligado ou não) das conversas particulares indicadas.

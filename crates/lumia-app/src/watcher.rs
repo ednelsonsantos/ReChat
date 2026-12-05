@@ -40,6 +40,10 @@ pub struct Config {
 pub struct Watcher {
     pub socket: StreamSocket,
     pub jid: String,
+    /// Id da sessão retomável (XEP-0198), se foi pedida e o servidor aceitou.
+    pub resume_id: Option<String>,
+    /// O que já chegou depois do último passo do login (vai para a caixa).
+    pub leftover: String,
     /// Etapas do login, para o log (sem senha).
     pub steps: Vec<String>,
 }
@@ -233,17 +237,126 @@ fn hand_over(socket: &StreamSocket, socket_id: &str) -> crate::winrt::Result<Opt
 
 /// Faz o login completo. `task`: a tarefa do broker (precisa ser ligada antes
 /// de conectar). Em caso de erro, devolve a mensagem e as etapas até ali.
-pub fn connect(cfg: &Config, task: GUID) -> Result<Watcher, (String, Vec<String>)> {
+pub fn connect(cfg: &Config, task: GUID, resumable: bool) -> Result<Watcher, (String, Vec<String>)> {
     let mut steps = Vec::new();
-    match run(cfg, task, &mut steps) {
-        Ok((socket, jid)) => Ok(Watcher { socket, jid, steps }),
+    match run(cfg, task, resumable, &mut steps) {
+        Ok((socket, jid, resume_id, leftover)) => Ok(Watcher { socket, jid, resume_id, leftover, steps }),
         Err(e) => Err((e, steps)),
     }
 }
 
-fn run(cfg: &Config, task: GUID, steps: &mut Vec<String>) -> Result<(StreamSocket, String), String> {
+/// Retoma a sessão `id` (XEP-0198) num socket novo, sem bind, presença nem
+/// salas: o servidor guardou tudo e reenvia o que a vigia não confirmou.
+/// Devolve o socket, quantas das nossas o servidor diz ter recebido e o que
+/// já chegou junto da confirmação.
+fn resume_session(cfg: &Config, task: GUID, id: &str, h: u32, steps: &mut Vec<String>) -> Result<(StreamSocket, String), String> {
+    let (mut stream, features, _) = authenticate(cfg, Some(task), false, steps)?;
+    if !features.contains("urn:xmpp:sm:3") {
+        return Err("o servidor não oferece mais a retomada".into());
+    }
+    stream.send(&format!("<resume xmlns='urn:xmpp:sm:3' h='{h}' previd='{}'/>", escape(id)))?;
+    let answer = stream.read_until(|b| tag_end(b, "<resumed").is_some() || tag_end(b, "<failed").is_some())?;
+    if let Some(end) = tag_end(&answer, "<failed") {
+        return Err(format!("recusada ({})", short(&answer[..end])));
+    }
+    let end = tag_end(&answer, "<resumed").unwrap_or(answer.len());
+    let leftover = answer[end..].to_string();
+    // O "inativo" do CSI é da conexão: vai de novo (não é stanza, não conta).
+    if features.contains("urn:xmpp:csi:0") {
+        stream.send("<inactive xmlns='urn:xmpp:csi:0'/>")?;
+    }
+    Ok((stream.socket, leftover))
+}
+
+/// Fim (posição depois do `>`) do primeiro elemento `start` (ex. "<resumed")
+/// de `xml`, vazio (`/>`) ou com conteúdo; `None` se ainda não chegou inteiro.
+fn tag_end(xml: &str, start: &str) -> Option<usize> {
+    let i = xml.find(start)?;
+    let rest = &xml[i..];
+    let open = rest.find('>')?;
+    if rest[..open].ends_with('/') {
+        return Some(i + open + 1);
+    }
+    let name = &start[1..];
+    let close = format!("</{name}>");
+    rest.find(&close).map(|c| i + c + close.len())
+}
+
+fn run(cfg: &Config, task: GUID, resumable: bool, steps: &mut Vec<String>) -> Result<(StreamSocket, String, Option<String>, String), String> {
+    let (mut stream, features, jid) = authenticate(cfg, Some(task), true, steps)?;
+    // Sessão retomável antes da presença: antes dela o servidor não manda
+    // nada, então nenhuma stanza fica de fora da contagem.
+    let mut resume_id = None;
+    let mut leftover = String::new();
+    if resumable && features.contains("urn:xmpp:sm:3") {
+        stream.send("<enable xmlns='urn:xmpp:sm:3' resume='true'/>")?;
+        let answer = stream.read_until(|b| tag_end(b, "<enabled").is_some() || tag_end(b, "<failed").is_some())?;
+        match tag_end(&answer, "<enabled") {
+            Some(end) => {
+                let tag = &answer[answer.find("<enabled").unwrap_or(0)..];
+                resume_id = attr(tag, "id").filter(|_| matches!(attr(tag, "resume").as_deref(), Some("true" | "1")));
+                leftover = answer[end..].to_string();
+                steps.push(match &resume_id {
+                    Some(_) => "sessão retomável ligada (XEP-0198)".into(),
+                    None => "o servidor ligou a confirmação de entrega, mas não a retomada".into(),
+                });
+            }
+            None => steps.push(format!("o servidor recusou a sessão retomável ({})", short(&answer))),
+        }
+        stream.buf.clear();
+    }
+    let mut extra = String::new();
+    if features.contains("urn:xmpp:csi:0") {
+        extra.push_str("<inactive xmlns='urn:xmpp:csi:0'/>");
+        steps.push("CSI: inativo (o servidor segura o que não é urgente)".into());
+    }
+    stream.send(&format!(
+        "<presence><priority>0</priority></presence>\
+         <iq type='set' id='carbons1'><enable xmlns='urn:xmpp:carbons:2'/></iq>{extra}"
+    ))?;
+    steps.push("presença enviada, carbons pedidos".into());
+    Ok((stream.socket, jid, resume_id, leftover))
+}
+
+/// Sondagem da retomada de sessão (XEP-0198), numa conexão à parte que não
+/// muda nada na vigia: entra com outro recurso, sem presença (ninguém vê),
+/// pede uma sessão retomável, anota o que o servidor responde e encerra o
+/// stream (encerrado assim, o servidor descarta a sessão na hora).
+pub fn probe_resume(cfg: &Config) -> Result<String, String> {
+    let mut steps = Vec::new();
+    let (mut stream, features, _) = authenticate(cfg, None, true, &mut steps)?;
+    let sm3 = features.contains("urn:xmpp:sm:3");
+    let csi = if features.contains("urn:xmpp:csi:0") { "CSI sim" } else { "CSI não" };
+    if !sm3 {
+        let _ = stream.send("</stream:stream>");
+        return Ok(format!("retomada de sessão (XEP-0198): o servidor não oferece; {csi}"));
+    }
+    stream.buf.clear();
+    stream.send("<enable xmlns='urn:xmpp:sm:3' resume='true'/>")?;
+    let answer = stream.read_until(|b| b.contains("<enabled") || b.contains("<failed"))?;
+    let _ = stream.send("</stream:stream>");
+    if answer.contains("<failed") {
+        return Ok(format!("retomada de sessão (XEP-0198): oferecida, mas o servidor recusou ligar ({}); {csi}", short(&answer)));
+    }
+    let tag = &answer[answer.find("<enabled").unwrap_or(0)..];
+    let resume = matches!(attr(tag, "resume").as_deref(), Some("true" | "1"));
+    let max = attr(tag, "max").map(|m| format!("{m} s")).unwrap_or_else(|| "o padrão do servidor (não informado)".into());
+    let location = attr(tag, "location").map(|l| format!(", volta por {l}")).unwrap_or_default();
+    Ok(if resume {
+        format!("retomada de sessão (XEP-0198): oferecida, guarda a sessão por {max}{location}; {csi}")
+    } else {
+        format!("retomada de sessão (XEP-0198): só confirmação de entrega, sem retomar; {csi}")
+    })
+}
+
+/// TCP, STARTTLS, SASL e (com `bind`) o bind. Devolve o stream, os recursos
+/// anunciados depois do login e o JID. `task`: a tarefa do broker, quando o
+/// socket vai para o Windows. Sem `bind` (para retomar a sessão), o JID vem vazio.
+fn authenticate(cfg: &Config, task: Option<GUID>, bind: bool, steps: &mut Vec<String>) -> Result<(Stream, String, String), String> {
     let socket = StreamSocket::new().map_err(|e| e.to_string())?;
-    socket.enable_transfer_ownership(task).map_err(|e| e.to_string())?;
+    if let Some(task) = task {
+        socket.enable_transfer_ownership(task).map_err(|e| e.to_string())?;
+    }
     let t = Instant::now();
     socket.connect(&cfg.host, cfg.port, TIMEOUT).map_err(|e| format!("conectar em {}:{}: {e}", cfg.host, cfg.port))?;
     steps.push(format!("TCP {}:{} ({} ms)", cfg.host, cfg.port, t.elapsed().as_millis()));
@@ -312,6 +425,9 @@ fn run(cfg: &Config, task: GUID, steps: &mut Vec<String>) -> Result<(StreamSocke
     stream.send(&stream_header(&cfg.domain))?;
     let features = stream.read_until(|b| b.contains("</stream:features>"))?;
     stream.buf.clear();
+    if !bind {
+        return Ok((stream, features, String::new()));
+    }
     stream.send(&format!(
         "<iq type='set' id='bind1'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>{}</resource></bind></iq>",
         escape(&cfg.resource)
@@ -320,17 +436,7 @@ fn run(cfg: &Config, task: GUID, steps: &mut Vec<String>) -> Result<(StreamSocke
     let jid = element_text(&bound, "jid").ok_or_else(|| format!("bind falhou: {}", short(&bound)))?;
     steps.push(format!("bind: {jid}"));
     stream.buf.clear();
-    let mut extra = String::new();
-    if features.contains("urn:xmpp:csi:0") {
-        extra.push_str("<inactive xmlns='urn:xmpp:csi:0'/>");
-        steps.push("CSI: inativo (o servidor segura o que não é urgente)".into());
-    }
-    stream.send(&format!(
-        "<presence><priority>0</priority></presence>\
-         <iq type='set' id='carbons1'><enable xmlns='urn:xmpp:carbons:2'/></iq>{extra}"
-    ))?;
-    steps.push("presença enviada, carbons pedidos".into());
-    Ok((stream.socket, jid))
+    Ok((stream, features, jid))
 }
 
 /// Dica para os erros de certificado do Windows.
@@ -520,6 +626,16 @@ pub struct Inbox {
     seen: Vec<String>,
     /// Salas vigiadas (não fica no arquivo: vem do `Service` a cada despertar).
     pub rooms: Vec<WatchedRoom>,
+    /// Sessão retomável (XEP-0198): id, stanzas recebidas desde que ligou
+    /// (o "h" que o servidor pede) e quando chegou a última (segundos Unix).
+    pub sm: Option<SmState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmState {
+    pub id: String,
+    pub h: u32,
+    pub when: u64,
 }
 
 const SEEN_KEEP: usize = 100;
@@ -529,19 +645,35 @@ impl Inbox {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut pending = Vec::new();
         let mut seen = Vec::new();
+        let mut sm = None;
         for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("sm ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(id), Some(h), Some(when)) = (parts.next(), parts.next(), parts.next()) {
+                    if let (Ok(h), Ok(when)) = (h.parse(), when.parse()) {
+                        sm = Some(SmState { id: id.to_string(), h, when });
+                    }
+                }
+            }
             if let Some(b64) = line.strip_prefix("pending ") {
                 pending = base64_decode(b64.trim()).unwrap_or_default();
             } else if let Some(ids) = line.strip_prefix("seen ") {
                 seen = ids.split_whitespace().map(str::to_string).collect();
             }
         }
-        Self { path, pending, seen, rooms: Vec::new() }
+        Self { path, pending, seen, rooms: Vec::new(), sm }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let text = format!("seen {}\npending {}\n", self.seen.join(" "), base64_encode(&self.pending));
-        std::fs::write(&self.path, text)
+        let mut text = format!("seen {}\npending {}\n", self.seen.join(" "), base64_encode(&self.pending));
+        if let Some(sm) = &self.sm {
+            text.push_str(&format!("sm {} {} {}\n", sm.id, sm.h, sm.when));
+        }
+        // Arquivo novo e troca: um processo fechado no meio não deixa a
+        // contagem pela metade (contagem errada = mensagem repetida ou perdida).
+        let new = self.path.with_extension("novo");
+        std::fs::write(&new, text)?;
+        std::fs::rename(&new, &self.path)
     }
 
     /// Recomeça (nova conexão: a sobra da anterior não vale mais).
@@ -573,6 +705,17 @@ impl Inbox {
     }
 
     fn element(&mut self, el: &str, batch: &mut Batch) {
+        // XEP-0198: toda stanza recebida conta; o servidor pergunta com <r/> e
+        // a vigia responde quantas recebeu. Assim ele sabe o que reenviar se a
+        // conexão cair.
+        if let Some(sm) = &mut self.sm {
+            if el.starts_with("<message") || el.starts_with("<presence") || el.starts_with("<iq") {
+                sm.h = sm.h.wrapping_add(1);
+                sm.when = unix_now();
+            } else if (el.starts_with("<r ") || el.starts_with("<r/")) && el.contains("urn:xmpp:sm:3") {
+                batch.replies.push(format!("<a xmlns='urn:xmpp:sm:3' h='{}'/>", sm.h));
+            }
+        }
         if el.starts_with("<stream:error") {
             batch.closed = true;
         } else if el.starts_with("<iq") {
@@ -763,7 +906,14 @@ pub struct Service {
     pub vault_resource: String,
     /// Recurso XMPP da vigia (aparece como "aparelho" no Gajim).
     pub resource: &'static str,
+    /// Retomar a sessão (XEP-0198) quando a conexão cai, em vez de entrar do
+    /// zero e de novo em todas as salas.
+    pub resume: bool,
 }
+
+/// Até quando tentar retomar: o servidor do teste guarda a sessão por 24 h
+/// (86400 s, log de 05/12); com folga, para não pedir uma que já expirou.
+const RESUME_WITHIN: u64 = 23 * 3600;
 
 /// O que a vigia achou num despertar.
 pub struct Wake {
@@ -805,11 +955,12 @@ impl Service {
     pub fn start(&self, jid: &str, password: &str, host: &str, port: u16) -> Result<Vec<String>, String> {
         let lock = socket_busy(&self.socket_id);
         let _busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.start_locked(jid, password, host, port)
+        self.start_locked(jid, password, host, port).map(|(notes, _)| notes)
     }
 
     /// `start` com o socket já reservado (quem chama segura `SOCKET_BUSY`).
-    fn start_locked(&self, jid: &str, password: &str, host: &str, port: u16) -> Result<Vec<String>, String> {
+    /// Devolve também as mensagens que o servidor reenviou ao retomar a sessão.
+    fn start_locked(&self, jid: &str, password: &str, host: &str, port: u16) -> Result<(Vec<String>, Vec<Message>), String> {
         let _ = std::fs::create_dir_all(&self.dir);
         let build = build_stamp();
         let registering = REGISTER_BUSY.lock().unwrap_or_else(|e| e.into_inner());
@@ -818,7 +969,7 @@ impl Service {
         let task = match self.stored_task() {
             Some(task) if saved_build.trim() == build => {
                 if self.is_running() {
-                    return Ok(vec!["vigia já está ligada".into()]);
+                    return Ok((vec!["vigia já está ligada".into()], Vec::new()));
                 }
                 task
             }
@@ -833,8 +984,9 @@ impl Service {
         };
         drop(registering);
         let _ = std::fs::write(self.file("vigia-host.txt"), format!("{host}:{port}"));
-        notes.extend(self.login(jid, password, host, port, task)?);
-        Ok(notes)
+        let (more, messages) = self.login(jid, password, host, port, task)?;
+        notes.extend(more);
+        Ok((notes, messages))
     }
 
     /// Tarefas extras que dão nova chance à vigia quando a reconexão falha (visto
@@ -885,7 +1037,11 @@ impl Service {
         let (host, port) = self.saved_host(&jid);
         wake.notes.push("vigia: nova tentativa".into());
         match self.start_locked(&jid, &password, &host, port) {
-            Ok(notes) => wake.notes.extend(notes),
+            Ok((notes, messages)) => {
+                wake.notes.extend(notes);
+                // Retomada depois de a rede voltar: o que chegou com ela fora.
+                wake.messages.extend(messages);
+            }
             // Logo depois de instalar, o gatilho "app atualizado" e o app que
             // está abrindo registram a tarefa juntos; o Windows recusa um
             // (cota, 0x80070718) e o do app vale. Não é falha.
@@ -920,7 +1076,7 @@ impl Service {
                 let _ = std::fs::remove_file(self.shared(f));
             }
         }
-        for f in ["vigia-host.txt", "vigia-inbox.txt", "vigia-salas-dentro.txt", "vigia-status-enviado.txt"] {
+        for f in ["vigia-host.txt", "vigia-inbox.txt", "vigia-inbox.novo", "vigia-salas-dentro.txt", "vigia-status-enviado.txt"] {
             let _ = std::fs::remove_file(self.file(f));
         }
     }
@@ -936,7 +1092,9 @@ impl Service {
         crate::background::is_task_registered(id).unwrap_or(false).then_some(id)
     }
 
-    fn login(&self, jid: &str, password: &str, host: &str, port: u16, task: GUID) -> Result<Vec<String>, String> {
+    /// Entra: retoma a sessão anterior se der (XEP-0198), senão do zero.
+    /// Devolve as notas e as mensagens que o servidor reenviou na retomada.
+    fn login(&self, jid: &str, password: &str, host: &str, port: u16, task: GUID) -> Result<(Vec<String>, Vec<Message>), String> {
         let (user, domain) = jid.split_once('@').ok_or("endereço sem @")?;
         let cfg = Config {
             username: user.to_string(),
@@ -946,14 +1104,48 @@ impl Service {
             port,
             resource: self.resource.to_string(),
         };
-        let w = connect(&cfg, task).map_err(|(e, _)| e)?;
         let mut inbox = Inbox::load(self.file("vigia-inbox.txt"));
+        inbox.rooms = self.rooms();
+        let mut notes = Vec::new();
+        let previous = inbox.sm.clone().filter(|sm| self.resume && unix_now().saturating_sub(sm.when) < RESUME_WITHIN);
+        if let Some(sm) = previous {
+            let mut steps = Vec::new();
+            match resume_session(&cfg, task, &sm.id, sm.h, &mut steps) {
+                Ok((socket, leftover)) => {
+                    // A sobra da conexão anterior ficou sem contar: o servidor reenvia.
+                    inbox.reset_stream();
+                    let batch = inbox.feed(leftover.as_bytes());
+                    let _ = inbox.save();
+                    for reply in &batch.replies {
+                        let _ = socket.write_bytes(reply.as_bytes(), TIMEOUT);
+                    }
+                    let mut ka = self.keepalive();
+                    ka.connected(unix_now());
+                    self.save_keepalive(&ka);
+                    notes.extend(steps.into_iter().filter(|s| s.starts_with("TCP") || s.starts_with("login")));
+                    notes.push(format!(
+                        "sessão retomada (XEP-0198), sem entrar de novo nas salas; {} mensagem(ns) reenviada(s) já aqui",
+                        batch.messages.len()
+                    ));
+                    // As salas e o status só mudam se o app trocou alguma coisa.
+                    self.sync_status(&socket, &mut notes);
+                    self.sync_rooms(&socket, &mut notes);
+                    let refused = hand_over(&socket, &self.socket_id).map_err(|e| format!("entregar ao Windows: {e}"))?;
+                    notes.extend(refused);
+                    return Ok((notes, batch.messages));
+                }
+                Err(e) => notes.push(format!("retomada de sessão: {e}; entrando do zero")),
+            }
+        }
+        let w = connect(&cfg, task, self.resume).map_err(|(e, _)| e)?;
         inbox.reset_stream();
+        inbox.sm = w.resume_id.clone().map(|id| SmState { id, h: 0, when: unix_now() });
+        let batch = inbox.feed(w.leftover.as_bytes());
         let _ = inbox.save();
         let mut ka = self.keepalive();
         ka.connected(unix_now());
         self.save_keepalive(&ka);
-        let mut notes = w.steps;
+        notes.extend(w.steps);
         // Conexão nova: o status escolhido no app e as salas, de novo.
         let _ = std::fs::remove_file(self.file("vigia-salas-dentro.txt"));
         let _ = std::fs::remove_file(self.file("vigia-status-enviado.txt"));
@@ -963,7 +1155,40 @@ impl Service {
         notes.push(refused.unwrap_or_else(|| "keepalive do Windows: 15 min".into()));
         notes.push(format!("espaço em branco a cada {} s", ka.interval));
         notes.push(format!("vigia {} com o Windows", w.jid));
-        Ok(notes)
+        Ok((notes, batch.messages))
+    }
+
+    /// Sonda a retomada de sessão do servidor desta conta uma vez (o resultado
+    /// fica em `vigia-retomada.txt`; uma falha tenta de novo no dia seguinte).
+    /// `None`: já sondado.
+    pub fn probe_resume_once(&self, jid: &str, password: &str, host: &str, port: u16) -> Option<String> {
+        let path = self.file("vigia-retomada.txt");
+        let now = unix_now();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let (when, ok) = text.split_once(' ').map_or((0, false), |(w, r)| (w.parse().unwrap_or(0), r.starts_with("ok")));
+            if ok || now.saturating_sub(when) < 86_400 {
+                return None;
+            }
+        }
+        let (user, domain) = jid.split_once('@')?;
+        let cfg = Config {
+            username: user.to_string(),
+            domain: domain.to_string(),
+            password: password.to_string(),
+            host: host.to_string(),
+            port,
+            resource: "RedstoneChat-teste".into(),
+        };
+        let result = probe_resume(&cfg);
+        let line = match &result {
+            Ok(r) => format!("{now} ok {r}"),
+            Err(e) => format!("{now} falhou {e}"),
+        };
+        let _ = std::fs::write(&path, line);
+        Some(match result {
+            Ok(r) => r,
+            Err(e) => format!("retomada de sessão: a sondagem falhou ({e}); tenta de novo amanhã"),
+        })
     }
 
     /// Um despertar da vigia (já filtrado pelo `socket_id`). Lê, responde,
@@ -1233,7 +1458,10 @@ impl Service {
         };
         let (host, port) = self.saved_host(&jid);
         match self.login(&jid, &password, &host, port, task) {
-            Ok(notes) => wake.notes.extend(notes),
+            Ok((notes, messages)) => {
+                wake.notes.extend(notes);
+                wake.messages.extend(messages);
+            }
             // Logo depois da queda a rede às vezes ainda está dormindo e o TCP
             // falha na hora (0x800005B4, 0x80072AF9). Antes a vigia só voltava
             // no gatilho de 15 min; agora tenta mais uma vez neste despertar.
@@ -1241,7 +1469,10 @@ impl Service {
                 wake.notes.push(format!("vigia: não consegui entrar ({e}); tento de novo em 8 s"));
                 std::thread::sleep(Duration::from_secs(8));
                 match self.login(&jid, &password, &host, port, task) {
-                    Ok(notes) => wake.notes.extend(notes),
+                    Ok((notes, messages)) => {
+                        wake.notes.extend(notes);
+                        wake.messages.extend(messages);
+                    }
                     Err(e) => wake.notes.push(format!("vigia: não consegui entrar de novo ({e})")),
                 }
             }
@@ -1267,7 +1498,7 @@ mod tests {
     use super::{Inbox, Message, OMEMO_NOTICE, SUBSCRIBE_NOTICE};
 
     fn inbox() -> Inbox {
-        Inbox { path: std::env::temp_dir().join("watcher-test-inbox.txt"), pending: Vec::new(), seen: Vec::new(), rooms: Vec::new() }
+        Inbox { path: std::env::temp_dir().join("watcher-test-inbox.txt"), pending: Vec::new(), seen: Vec::new(), rooms: Vec::new(), sm: None }
     }
 
     #[test]
@@ -1392,6 +1623,40 @@ mod tests {
         let mut again = Inbox::load(ib.path.clone());
         assert_eq!(again.feed(b"om='a@x' id='m9'><body>x</body></message>").messages.len(), 0, "m9 já vista");
         let _ = std::fs::remove_file(&ib.path);
+    }
+
+    #[test]
+    fn counts_stanzas_and_answers_the_server() {
+        // Arquivo próprio: os testes rodam juntos e o de `inbox()` é compartilhado.
+        let mut ib = inbox();
+        ib.path = std::env::temp_dir().join("watcher-test-sm.txt");
+        // Sem sessão retomável: nada conta, nada responde.
+        assert!(ib.feed(b"<r xmlns='urn:xmpp:sm:3'/>").replies.is_empty());
+        ib.sm = Some(super::SmState { id: "s1".into(), h: 0, when: 0 });
+        let batch = ib.feed(
+            b"<presence from='sala@x/ana'/><message type='chat' from='a@x' id='m1'><body>oi</body></message>\
+              <iq type='get' id='p1' from='x'><ping xmlns='urn:xmpp:ping'/></iq><a xmlns='urn:xmpp:sm:3' h='3'/>\
+              <r xmlns='urn:xmpp:sm:3'/><presence from='sala@x/bia'/><r xmlns='urn:xmpp:sm:3'/><mess",
+        );
+        // As respostas saem com o h de cada momento; <a/> e <r/> não contam.
+        assert_eq!(batch.replies.len(), 3);
+        assert_eq!(batch.replies[1], "<a xmlns='urn:xmpp:sm:3' h='3'/>");
+        assert_eq!(batch.replies[2], "<a xmlns='urn:xmpp:sm:3' h='4'/>");
+        // A stanza cortada só conta quando chega inteira, mesmo num processo novo.
+        ib.save().unwrap();
+        let mut again = Inbox::load(ib.path.clone());
+        assert_eq!(again.sm.as_ref().map(|s| s.h), Some(4));
+        again.feed(b"age type='chat' from='b@x' id='m2'><body>x</body></message>");
+        assert_eq!(again.sm.as_ref().map(|s| s.h), Some(5));
+        let _ = std::fs::remove_file(&ib.path);
+    }
+
+    #[test]
+    fn finds_the_end_of_a_tag() {
+        assert_eq!(super::tag_end("x<resumed xmlns='a' h='2'/><message", "<resumed"), Some(27));
+        assert_eq!(super::tag_end("<failed xmlns='a'><item-not-found/></failed>z", "<failed"), Some(44));
+        assert_eq!(super::tag_end("<failed xmlns='a'><item", "<failed"), None);
+        assert_eq!(super::tag_end("<enabled", "<enabled"), None);
     }
 
     #[test]

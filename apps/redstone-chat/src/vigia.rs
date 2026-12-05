@@ -38,6 +38,9 @@ fn service_for(slot: u32) -> Service {
         task_name: "redstone-vigia",
         vault_resource: crate::accounts::vault_resource(slot),
         resource: "RedstoneChat-vigia",
+        // Retomada de sessão (XEP-0198) nas duas contas (validada na primeira
+        // no log de 05/12, inclusive com mensagens chegando com a rede fora).
+        resume: true,
     }
 }
 
@@ -66,7 +69,14 @@ fn start_slot(slot: u32, jid: String, password: String, server: Option<(String, 
         let (host, port) = server.or_else(|| resolve_srv(&domain)).unwrap_or((domain, 5222));
         crate::log(&format!("vigia {slot}: ligando via {host}:{port}"));
         match service_for(slot).start(&jid, &password, &host, port) {
-            Ok(notes) => notes.iter().for_each(|n| crate::log(&format!("vigia {slot}: {n}"))),
+            Ok(notes) => {
+                notes.iter().for_each(|n| crate::log(&format!("vigia {slot}: {n}")));
+                // Uma vez por conta: o que o servidor oferece para retomar a sessão
+                // (a vigia ainda não usa; é para decidir se vale implementar).
+                if let Some(note) = service_for(slot).probe_resume_once(&jid, &password, &host, port) {
+                    crate::log(&format!("vigia {slot}: {note}"));
+                }
+            }
             Err(e) => {
                 crate::log(&format!("vigia {slot}: não liguei ({e})"));
                 // Tenta de novo no próximo login.
@@ -160,7 +170,10 @@ pub fn on_background(args: Ptr) {
                 for slot in slots {
                     crate::accounts::with_slot(slot, || {
                         if crate::load_setting("notify", true) {
-                            service().retry().notes.iter().for_each(|n| crate::log(&format!("[{slot}] {n}")));
+                            let wake = service().retry();
+                            wake.notes.iter().for_each(|n| crate::log(&format!("[{slot}] {n}")));
+                            // A sessão retomada traz o que chegou com a rede fora.
+                            alert(slot, wake);
                         }
                     });
                 }
@@ -179,6 +192,11 @@ fn on_wake(slot: u32, reason: lumia_app::background::Reason, socket: Option<lumi
     let wake = service().handle(reason, socket);
     let tag = if slot == 1 { String::new() } else { format!("[{slot}] ") };
     wake.notes.iter().for_each(|n| crate::log(&format!("{tag}{n}")));
+    alert(slot, wake);
+}
+
+/// Avisa (bloco e notificação) as mensagens que a vigia trouxe.
+fn alert(slot: u32, wake: lumia_app::watcher::Wake) {
     let on_screen = slot == crate::accounts::active();
     // Só quando chegou mensagem: o Lumia acorda a vigia a cada ~60 s, e
     // antecipar a reconexão em todo despertar fazia a conexão principal tentar

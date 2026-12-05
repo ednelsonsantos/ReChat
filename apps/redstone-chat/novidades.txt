@@ -1,5 +1,6 @@
+• Mensagens que chegam com o celular sem rede agora avisam assim que a rede volta.
+• A vigia das duas contas retoma a sessão quando a conexão cai, sem entrar de novo nas salas (menos dados).
+• O app atende você (enviar, reagir) enquanto carrega as conversas, e carrega as particulares primeiro.
 • O cadeado não desliga mais sozinho quando você envia com OMEMO ligado.
 • Avisos das salas em Configurações: desligar ou ligar em todas de uma vez, ou escolher sala por sala.
-• Ao sair da tela durante a carga, o app espera a conexão fechar antes de ser suspenso.
 • Mensagem cifrada que já abriu continua abrindo, mesmo se o app fechar no meio da carga.
-• Ao rolar a conversa, o dia e a hora aparecem no topo.
