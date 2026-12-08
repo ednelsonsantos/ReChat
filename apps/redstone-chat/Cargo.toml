@@ -37,6 +37,9 @@ xmpp-parsers = { workspace = true }
 serde_json = "1"
 # SASLprep da senha (o tokio-xmpp não faz); já vem no Cargo.lock pelo jid.
 stringprep = "0.1"
+# Login da conexão principal feito no conector (para a retomada de sessão,
+# XEP-0198): o mesmo SASL do tokio-xmpp, já no Cargo.lock.
+sasl = "0.5"
 # Figurinhas: sem duplicata na biblioteca (sha256 dos bytes, como o isaCloud).
 sha2 = "0.10"
 # Chaves OMEMO já abertas (omemo_keys.rs), a versão do Prose.

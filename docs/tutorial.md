@@ -34,6 +34,8 @@ Precisa de um Lumia com Windows 10 Mobile 1703 (build 15063) ou mais novo.
 3. Em *Apps manager > Install app*, escolha o pacote `.appx`, baixado das [releases](https://github.com/ednelsonsantos/ReChat/releases/latest) ou compilado por você.
    - **Só na primeira instalação:** acrescente como dependência o `Microsoft.VCLibs.arm.14.00.appx`. Ele vem com as ferramentas de UWP do Visual Studio, em `C:\Program Files (x86)\Microsoft SDKs\Windows Kits\10\ExtensionSDKs\Microsoft.VCLibs\14.0\Appx\Retail\arm`.
    - Nas atualizações, basta o pacote novo: ele instala por cima e mantém contas, conversas e chaves.
+   - Erro `0x80073CFD` ("A Prerequisite for an install could not be satisfied"): o Windows do aparelho é mais antigo que o 1703. Veja a versão em *Configurações > Sistema > Sobre*.
+   - Erro `0x80073CF3` ("dependency or conflict validation"): faltou o VCLibs (ARM, não x86) como dependência, ou há outra versão do RedstoneChat instalada; desinstale e tente de novo.
 
 ## 2. Entrar na conta
 
@@ -66,6 +68,8 @@ Na barra de baixo:
 - **configurações**, em *Mais*.
 
 O bloco do RedstoneChat na tela inicial mostra a última mensagem e o total de não lidas de todas as contas.
+
+**Sair do app e voltar.** Se o servidor permite (XEP-0198, como o xmpp.social.br e o isacloud.im), sair da tela não desliga a conta: a sessão fica guardada no servidor e, na volta, o app a retoma em menos de 1 s, com o que chegou nesse meio-tempo, sem entrar de novo nas salas. Uma queda de rede com o app aberto também se resolve sozinha. Depois de muito tempo fora (no isaCloud, cerca de 1 h) o servidor descarta a sessão e o app entra do zero. Nesse caso, as mensagens que você mandou pouco antes da queda e que o servidor não confirmou são conferidas no arquivo dele e reenviadas só se não tiverem chegado. Fechar o app de vez (voltar e fechar no X) sempre faz entrar do zero na próxima vez.
 
 ## 4. Conversar
 
@@ -215,7 +219,7 @@ Com as notificações ligadas, uma segunda conexão, a **vigia** (`RedstoneChat-
 - Mensagens de desconhecidos não avisam: ficam em CONVITES.
 - Em salas grandes, escolher **Nenhum** nos avisos economiza bateria e dados, porque a vigia nem entra nelas.
 - O Windows fecha a conexão da vigia de tempos em tempos (a cada 7 a 25 minutos), e ela volta sozinha. Se o servidor permite (XEP-0198, como o xmpp.social.br e o isacloud.im), ela **retoma a sessão**: não entra de novo nas salas, e a volta gasta poucos KB em vez de uns 220 KB.
-- Mensagens que chegaram com o celular sem rede (modo avião, sem sinal) avisam quando a rede volta, uma vez cada. O servidor guarda a sessão por até 24 h; nesse tempo a conta pode aparecer online para os contatos.
+- Mensagens que chegaram com o celular sem rede (modo avião, sem sinal) avisam quando a rede volta, uma vez cada. O servidor anuncia guardar a sessão por até 24 h (na prática, o isaCloud guardou cerca de 1 h); nesse tempo a conta pode aparecer online para os contatos.
 
 O Windows pode pedir para permitir o RedstoneChat em segundo plano. Deixe sempre permitido.
 

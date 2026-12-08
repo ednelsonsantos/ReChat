@@ -3273,6 +3273,13 @@ fn on_tick(_args: Ptr) {
         let Some(event) = event else { break };
         handle_event(event);
     }
+    // Conexão principal retomando a sessão (sem socket): quem avisa é a vigia.
+    STATE.with(|s| {
+        let s = s.borrow();
+        if let (false, Some(session)) = (s.paused, &s.session) {
+            APP_ONLINE.store(s.online && session.link_live(), std::sync::atomic::Ordering::SeqCst);
+        }
+    });
 
     let retry = STATE.with(|s| {
         let s = s.borrow();
@@ -3553,6 +3560,11 @@ fn handle_event(event: Event) {
                 show_login(Some(&message));
             } else if auth_failed {
                 logout(Some("A senha guardada foi recusada pelo servidor. Entre de novo."));
+            } else if reason.contains(connector::RESUME_REFUSED) {
+                // O servidor não tinha mais a sessão: entra do zero já, sem contar como falha.
+                STATE.with(|s| s.borrow_mut().reconnect_at = Some(Instant::now()));
+                set_status("Entrando de novo...");
+                refresh_chat_header();
             } else if reason == session::NAME_CHANGED {
                 // Não é queda: volta logo, sem contar como falha.
                 STATE.with(|s| s.borrow_mut().reconnect_at = Some(Instant::now() + RECONNECT_AFTER));
@@ -4258,18 +4270,26 @@ fn pause_when_hidden() {
     if load_setting("keep_online", false) || picking_photo() {
         return;
     }
-    let session = STATE.with(|s| {
+    // Com retomada de sessão (XEP-0198) a conexão só estaciona: o servidor
+    // guarda as salas e o que chegar, e a volta não entra de novo em tudo.
+    let (parked, session) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         if s.account.is_none() || s.logging_in {
-            return None;
+            return (false, None);
         }
         s.paused = true;
-        s.online = false;
         APP_ONLINE.store(false, std::sync::atomic::Ordering::SeqCst);
         s.reconnect_at = None;
-        s.session.take()
+        if let Some(session) = s.session.as_ref().filter(|session| session.can_park()) {
+            session.park();
+            return (true, None);
+        }
+        s.online = false;
+        (false, s.session.take())
     });
-    if let Some(session) = session {
+    if parked {
+        log("app fora da tela: conexão estacionada, a sessão fica no servidor para a volta (a vigia continua)");
+    } else if let Some(session) = session {
         log("app fora da tela: conexão desligada (a vigia continua)");
         session.stop_detached();
     }
@@ -4277,15 +4297,22 @@ fn pause_when_hidden() {
 
 /// Voltou para a tela: reconecta se a conexão foi desligada ao sair.
 fn resume_when_visible() {
-    let account = STATE.with(|s| {
+    let (unparked, account) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         if !s.paused {
-            return None;
+            return (false, None);
         }
         s.paused = false;
-        s.account.clone()
+        if let Some(session) = &s.session {
+            session.unpark();
+            return (true, None);
+        }
+        (false, s.account.clone())
     });
-    if let Some(account) = account {
+    if unparked {
+        log("app de volta à tela: retomando a sessão");
+        recheck_layout();
+    } else if let Some(account) = account {
         log("app de volta à tela: reconectando");
         recheck_layout();
         connect(account);

@@ -256,6 +256,8 @@ pub struct ProseSession {
     stop: connector::Leaving,
     /// Algo a enviar já passou pela fila nesta sessão (ver `ask_to_stop`).
     queued: std::cell::Cell<bool>,
+    /// Conexão principal: estacionar com o app fora da tela (retomada de sessão).
+    link: connector::Link,
 }
 
 impl ProseSession {
@@ -265,14 +267,37 @@ impl ProseSession {
         let (event_tx, events) = mpsc::channel();
         let (commands, command_rx) = unbounded_channel();
         let stop = connector::Leaving::default();
+        let link = connector::LinkState::new();
         let thread = std::thread::Builder::new()
             .name("prose-session".into())
             .spawn({
                 let stop = stop.clone();
-                move || run(jid, password, dir, server, event_tx, command_rx, stop)
+                let link = link.clone();
+                move || run(jid, password, dir, server, event_tx, command_rx, stop, link)
             })
             .ok();
-        Self { events, commands, thread, stop, queued: std::cell::Cell::new(false) }
+        Self { events, commands, thread, stop, queued: std::cell::Cell::new(false), link }
+    }
+
+    /// O servidor guarda a sessão: dá para estacionar em vez de desligar.
+    pub fn can_park(&self) -> bool {
+        self.link.resumable()
+    }
+
+    /// App fora da tela: fecha o socket sem encerrar a sessão no servidor.
+    pub fn park(&self) {
+        self.link.park();
+    }
+
+    /// App de volta: pede a sessão guardada (se o servidor recusar, a sessão
+    /// termina com `connector::RESUME_REFUSED` e o app entra do zero).
+    pub fn unpark(&self) {
+        self.link.unpark();
+    }
+
+    /// Há socket de pé agora (falso estacionada ou retomando).
+    pub fn link_live(&self) -> bool {
+        self.link.live()
     }
 
     fn queue(&self, command: Command) -> bool {
@@ -464,6 +489,7 @@ fn run(
     events: mpsc::Sender<Event>,
     commands: UnboundedReceiver<Command>,
     stop: connector::Leaving,
+    link: connector::Link,
 ) {
     // O tokio-xmpp usa o provedor padrão do processo; só o primeiro registro vale.
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
@@ -486,7 +512,7 @@ fn run(
     }
     let Some(rt) = RUNTIME.get() else { return };
     let _running = Running::new();
-    let (reason, auth_failed) = rt.block_on(session(jid, password, dir, server, &events, commands, stop));
+    let (reason, auth_failed) = rt.block_on(session(jid, password, dir, server, &events, commands, stop, link));
     let _ = events.send(Event::Offline { reason, auth_failed });
 }
 
@@ -661,6 +687,7 @@ async fn session(
     events: &mpsc::Sender<Event>,
     mut commands: UnboundedReceiver<Command>,
     stop: connector::Leaving,
+    link: connector::Link,
 ) -> (String, bool) {
     let emit = |e: Event| events.send(e).is_ok();
 
@@ -690,7 +717,7 @@ async fn session(
     let keys = crate::omemo_keys::Keys::open(dir.join("omemo-chaves.txt"));
     let signal = Arc::new(crate::omemo_keys::Keeper::new(signal, keys.clone()));
     let client = Client::builder()
-        .set_connector_provider(connector::provider(server, leaving.clone(), keys.clone()))
+        .set_connector_provider(connector::provider(server, leaving.clone(), keys.clone(), link.clone()))
         .set_encryption_service(signal)
         .set_store(store)
         .set_avatar_repository(avatars)
@@ -802,7 +829,11 @@ async fn session(
         leave(&client, &leaving).await;
         return left();
     }
+    // Estacionada (app fora da tela): o histórico da fila espera a volta, senão
+    // cada conversa esgotaria os 15 s sem resposta.
+    let mut parked = link.subscribe();
     loop {
+        let is_parked = *parked.borrow_and_update();
         tokio::select! {
             // Em ordem: os avisos do Prose, a lista de salas, o que a pessoa
             // pede e, só sem nada disso, o histórico da próxima conversa da fila
@@ -1219,7 +1250,8 @@ async fn session(
                     }));
                 }
             },
-            _ = std::future::ready(()), if !pending.is_empty() => {
+            _ = parked.changed(), if is_parked => {}
+            _ = std::future::ready(()), if !pending.is_empty() && !is_parked => {
                 if let Some((peer, room)) = pending.pop_front() {
                     load_history(&me, &peer, &room, &mut seen, &emit).await;
                 }
@@ -1943,7 +1975,8 @@ mod stop_tests {
         let (_, events) = mpsc::channel();
         let (commands, rx) = unbounded_channel();
         let stop = connector::Leaving::default();
-        (ProseSession { events, commands, thread: None, stop, queued: std::cell::Cell::new(false) }, rx)
+        let link = connector::LinkState::new();
+        (ProseSession { events, commands, thread: None, stop, queued: std::cell::Cell::new(false), link }, rx)
     }
 
     #[tokio::test]

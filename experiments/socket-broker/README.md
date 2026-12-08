@@ -207,7 +207,9 @@ da tela. Riscos a medir:
   nesse caso, aceitar "Untrusted" no Windows e validar a cadeia no app com o
   `webpki-roots` (o socket informa o certificado do servidor e os intermediários);
 - sem Stream Management no tokio-xmpp: keepalive pelo broker e, se a conexão
-  cair, reconectar e buscar o que chegou no arquivo do servidor (MAM).
+  cair, reconectar e buscar o que chegou no arquivo do servidor (MAM). Depois
+  resolvido no app: a retomada de sessão (XEP-0198) foi feita na vigia e na
+  conexão principal, com o login próprio (ver CHANGELOG, dezembro de 2026).
 
 Problema no caminho: a rede Ethernet do PC estava como "Pública", e o
 firewall do Windows recusava a conexão do Lumia (`ConnectAsync` estourava o

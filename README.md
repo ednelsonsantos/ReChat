@@ -21,7 +21,7 @@ Os nomes e endereços nos prints são fictícios. Mais telas na [galeria de prin
 | Mídia | Fotos, câmera, arquivos, mensagem de voz e figurinhas. |
 | Salas | Entrar, procurar, salas salvas, senha e avisos por sala. |
 | Privacidade | Criptografia OMEMO, bloquear contato e mensagens de desconhecidos separadas em CONVITES. |
-| Lumia | Notificações, bloco com não lidas e avisos com o app fechado. |
+| Lumia | Notificações, bloco com não lidas, avisos com o app fechado e retomada de sessão: sair do app e voltar, ou perder a rede, não recarrega as salas. |
 
 Conversa com Gajim, Conversations, Monal, isaCloud e outros clientes XMPP.
 
@@ -32,6 +32,8 @@ Conversa com Gajim, Conversations, Monal, isaCloud e outros clientes XMPP.
 - O pacote das releases não tem a busca de GIF: ela precisa de chaves de API
   próprias, que só entram em quem compila. GIFs recebidos funcionam.
 - Vídeos recebidos ainda não tocam dentro do app.
+- Erro `0x80073CFD` na instalação: o Windows do aparelho é mais antigo que o 1703.
+  Erro `0x80073CF3`: faltou o VCLibs (ARM) como dependência.
 - É um projeto em teste, fora da loja, assinado com um certificado de teste.
   O que já foi validado está no [CHANGELOG](CHANGELOG.md).
 

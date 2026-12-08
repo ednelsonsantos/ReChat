@@ -1,6 +1,6 @@
 # Roadmap do RedstoneChat
 
-## Onde estamos (2026-11-29)
+## Onde estamos (2026-12-08)
 
 O app oficial é o **RedstoneChat** (`apps/redstone-chat`): tela XAML em Rust
 com o Prose como motor, testado no Lumia com xmpp.social.br e isacloud.im. O
@@ -9,7 +9,11 @@ que cada item fez e o resultado dos testes estão no [CHANGELOG.md](CHANGELOG.md
 Pronto (as tabelas abaixo ficam como registro do plano):
 
 - **2A:** contatos, presença, convites, histórico local e do servidor (MAM),
-  carbons, SRV, CSI, caps e várias contas (até 2, com 1 GB de memória ou mais).
+  carbons, SRV, CSI, caps, várias contas (até 2, com 1 GB de memória ou mais) e
+  retomada de sessão (XEP-0198) na conexão principal e na vigia. O login (SASL e
+  bind) passou do tokio-xmpp para o `connector.rs`; quando a retomada é recusada,
+  o app confere no arquivo do servidor (MAM) o que ficou sem confirmação e reenvia
+  o que faltou.
 - **2B:** ✓✓ de leitura, "digitando", editar, retirar, responder, reações,
   formatação (*negrito*, _itálico_, `código`), bloquear contato, busca e silenciar.
 - **2C:** salas, salas salvas, senha de sala, avisos por sala e OMEMO nas salas fechadas.
@@ -27,7 +31,8 @@ Pronto (as tabelas abaixo ficam como registro do plano):
 - salas: criar sala, moderação (expulsar e banir) e apelido por sala (este precisa de patch no Prose);
 - do Gajim: respostas rápidas, localização, ícone do app do contato e aniversários;
 - tela dividida (lista e conversa) no Continuum, como na maquete de `Layout/`;
-- depende do tokio-xmpp: Stream Management (XEP-0198), SCRAM-PLUS e SASL2/Bind2.
+- login: SCRAM-PLUS e SASL2/Bind2. Não dependem mais do tokio-xmpp, porque o login
+  agora é do app (`connector.rs`); o isaCloud já oferece o SASL2.
 
 ## Fase 1 (concluída, 2026-11-16)
 
@@ -63,7 +68,7 @@ Legenda de esforço: P = pequeno (dias), M = médio, G = grande (semanas).
 | Histórico local | — | A conversa não some ao fechar o app (arquivo na pasta do app) | M |
 | Histórico do servidor | XEP-0313 (MAM) | Buscar o que chegou com o app fechado ou em outro aparelho | M |
 | Cópias entre aparelhos | XEP-0280 (Carbons) | O que você manda pelo Gajim aparece no Lumia e vice-versa | P |
-| Retomar a sessão | XEP-0198 (Stream Management) | Não perder mensagens quando a rede cai; reconexão rápida | M |
+| Retomar a sessão ✓ | XEP-0198 (Stream Management) | Não perder mensagens quando a rede cai; reconexão rápida | M |
 | Achar o servidor pelo DNS | RFC 6120 + SRV | Contas cujo servidor não é o próprio domínio (ex.: isacloud.im -> im.isacloud.cc) | P |
 | Login com channel binding | SCRAM-*-PLUS, XEP-0440 | Proteção contra intermediário no TLS; alguns servidores preferem | P |
 | Login moderno | XEP-0388 (SASL2) + XEP-0386 (Bind2) | Menos idas e voltas no login (bom para rede móvel); o isacloud já oferece | M |

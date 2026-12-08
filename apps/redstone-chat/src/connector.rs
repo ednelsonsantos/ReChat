@@ -1,24 +1,40 @@
 // Copyright (c) 2026 Ednelson dos santos
 // Baseado em prose-core-client/prose-xmpp/src/connector/xmpp_rs.rs
-// (Copyright: 2023, Marc Bauer <mb@nesium.com>).
+// (Copyright: 2023, Marc Bauer <mb@nesium.com>) e, no login (SASL e bind), em
+// tokio-xmpp/src/client/{auth,bind}.rs (xmpp-rs, MPL-2.0).
 //
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Conector XMPP do Prose com servidor escolhido pelo usuário.
+//! Conector XMPP do Prose, com servidor escolhido pelo usuário e retomada de
+//! sessão (XEP-0198).
 //!
 //! O conector do Prose sempre acha o servidor pelo DNS (SRV). Este é o mesmo,
-//! com uma diferença: se a tela de login informar host e porta ("Opções
-//! avançadas de servidor"), conecta direto neles (`ServerConfig::Manual` do
-//! tokio-xmpp). O certificado continua sendo verificado pelo domínio da conta.
+//! com duas diferenças:
+//!
+//! - se a tela de login informar host e porta ("Opções avançadas de
+//!   servidor"), conecta direto neles (`ServerConfig::Manual` do tokio-xmpp).
+//!   O certificado continua sendo verificado pelo domínio da conta;
+//! - a sessão é retomável, como no Conversations, no Gajim e no Monal. O
+//!   `AsyncClient` do tokio-xmpp não faz isso ("TODO: implement session
+//!   management"), então o login (SASL e bind) é feito aqui, sobre as partes
+//!   públicas dele (TLS e fluxo XMPP). Quando a conexão cai, ou quando o app sai
+//!   da tela (a conexão fica "estacionada"), o servidor guarda a sessão: as
+//!   salas, o status e o que chegar. Na volta o app pede a sessão anterior, o
+//!   servidor reenvia o que faltou e o Prose nem percebe: não entra de novo nas
+//!   salas nem recarrega as conversas. Se o servidor recusar, o Prose recebe a
+//!   queda e o app entra do zero, como antes.
 
+use std::collections::{HashSet, VecDeque};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures::stream::StreamExt;
 use futures::SinkExt;
 use jid::FullJid;
@@ -28,23 +44,57 @@ use prose_xmpp::connector::{
     Connection as ConnectionTrait, ConnectionError, ConnectionEvent, ConnectionEventHandler,
     Connector as ConnectorTrait,
 };
+use sasl::client::mechanisms::{Plain, Scram};
+use sasl::client::Mechanism;
+use sasl::common::scram::{Sha1, Sha256};
+use sasl::common::Credentials;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::{task, time};
+use tokio_xmpp::connect::ServerConnector;
+use tokio_xmpp::jid::Jid;
+use tokio_xmpp::parsers::bind::{BindQuery, BindResponse};
+use tokio_xmpp::parsers::iq::{Iq, IqType};
+use tokio_xmpp::parsers::ns;
+use tokio_xmpp::parsers::sasl::{Auth, Challenge, Failure, Mechanism as XMPPMechanism, Response, Success};
 use tokio_xmpp::starttls::ServerConfig;
-use tokio_xmpp::{AsyncClient, AsyncConfig, Error, Event, Packet};
+use tokio_xmpp::xmpp_stream::XMPPStream;
+use tokio_xmpp::{AuthError, Error, Packet, ProtocolError};
 
-type XmppClient = AsyncClient<ServerConfig>;
+type Tls = <ServerConfig as ServerConnector>::Stream;
+type Stream = XMPPStream<Tls>;
 
 /// Servidor manual: (host, porta). `None`: achar pelo DNS (SRV), como o Prose.
 pub type Server = Option<(String, u16)>;
+
+const SM: &str = "urn:xmpp:sm:3";
+/// Quanto pedimos ao servidor para guardar a sessão com o app fora da tela (ele
+/// pode dar menos). Se o processo morrer estacionado, a sessão fica "online" no
+/// servidor até esse prazo; a vigia já aparece online de todo jeito.
+const SM_MAX: u64 = 6 * 3600;
+/// Pedido de confirmação (`<r/>`) sem nada chegando nesse tempo: a conexão
+/// morreu sem o Windows avisar. Menos que os 15 s em que o Prose desiste do
+/// ping e derruba tudo.
+const SILENT_DEAD: Duration = Duration::from_secs(8);
+/// Depois de retomar, os relógios do Prose esperam esse tempo antes de dar por
+/// perdidos os pedidos feitos antes da queda (eles vão de novo e são respondidos).
+const GRACE: Duration = Duration::from_secs(10);
+/// Esperas entre as tentativas de retomar sem rede (~2 min no total); depois
+/// disso o Prose recebe a queda e o app entra do zero, como antes.
+const RETRY: [u64; 8] = [0, 2, 5, 10, 20, 30, 30, 30];
+
+/// Começo do motivo de queda quando o servidor recusou a retomada: o app entra
+/// do zero na hora, sem contar como falha.
+pub const RESUME_REFUSED: &str = "retomada de sessão recusada";
 
 struct Connector {
     server: Server,
     leaving: Leaving,
     keys: Arc<crate::omemo_keys::Keys>,
+    link: Link,
 }
 
 /// Ligada pela sessão antes de ela mesma pedir o fim da conexão (trocar de
@@ -52,20 +102,306 @@ struct Connector {
 /// ser o Prose desistindo depois do ping sem resposta.
 pub type Leaving = Arc<AtomicBool>;
 
-pub fn provider(server: Server, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>) -> ConnectorProvider {
-    Box::new(move || Box::new(Connector { server: server.clone(), leaving: leaving.clone(), keys: keys.clone() }))
+/// O que a tela sabe da conexão principal e como ela estaciona.
+pub type Link = Arc<LinkState>;
+
+pub struct LinkState {
+    /// App fora da tela: a conexão fica fechada sem encerrar a sessão no servidor.
+    parked: watch::Sender<bool>,
+    /// O servidor aceitou guardar a sessão (dá para estacionar).
+    resumable: AtomicBool,
+    /// Há um socket de pé agora (não está estacionada nem retomando).
+    live: AtomicBool,
 }
 
-fn init_client(jid: &FullJid, password: SecretString, server: &Server) -> XmppClient {
-    let server = match server {
+impl LinkState {
+    pub fn new() -> Link {
+        Arc::new(LinkState { parked: watch::channel(false).0, resumable: AtomicBool::new(false), live: AtomicBool::new(false) })
+    }
+
+    pub fn resumable(&self) -> bool {
+        self.resumable.load(Ordering::SeqCst)
+    }
+
+    pub fn live(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    pub fn park(&self) {
+        self.parked.send_replace(true);
+    }
+
+    pub fn unpark(&self) {
+        self.parked.send_replace(false);
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.parked.subscribe()
+    }
+}
+
+pub fn provider(server: Server, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>, link: Link) -> ConnectorProvider {
+    Box::new(move || {
+        Box::new(Connector { server: server.clone(), leaving: leaving.clone(), keys: keys.clone(), link: link.clone() })
+    })
+}
+
+fn server_config(server: &Server) -> ServerConfig {
+    match server {
         Some((host, port)) => ServerConfig::Manual { host: host.clone(), port: *port },
         None => ServerConfig::UseSrv,
-    };
-    AsyncClient::new_with_config(AsyncConfig {
-        jid: jid.clone().into(),
-        password: password.expose_secret().to_string(),
-        server,
+    }
+}
+
+/// TLS, SASL e o fluxo autenticado (antes do bind ou da retomada).
+async fn open(server: &ServerConfig, jid: &Jid, password: &SecretString) -> Result<Stream, Error> {
+    let stream = server.connect(jid, ns::JABBER_CLIENT).await?;
+    let binding = <ServerConfig as ServerConnector>::channel_binding(stream.stream.get_ref())?;
+    let creds = Credentials::default()
+        .with_username(jid.node().map(|n| n.as_str()).unwrap_or_default())
+        .with_password(password.expose_secret())
+        .with_channel_binding(binding);
+    let tls = auth(stream, creds).await?;
+    XMPPStream::start(tls, jid.clone(), ns::JABBER_CLIENT.to_owned()).await
+}
+
+/// SASL, como o tokio-xmpp (SCRAM-SHA-256, SCRAM-SHA-1, PLAIN).
+async fn auth(mut stream: Stream, creds: Credentials) -> Result<Tls, Error> {
+    type Make = Box<dyn Fn(&Credentials) -> Option<Box<dyn Mechanism + Send + Sync>> + Send>;
+    let local: Vec<Make> = vec![
+        Box::new(|c| Scram::<Sha256>::from_credentials(c.clone()).ok().map(|m| Box::new(m) as _)),
+        Box::new(|c| Scram::<Sha1>::from_credentials(c.clone()).ok().map(|m| Box::new(m) as _)),
+        Box::new(|c| Plain::from_credentials(c.clone()).ok().map(|m| Box::new(m) as _)),
+    ];
+    let remote: Vec<String> = stream.stream_features.sasl_mechanisms()?.collect();
+    for make in local {
+        let Some(mut mechanism) = make(&creds) else { continue };
+        if !remote.iter().any(|m| m == mechanism.name()) {
+            continue;
+        }
+        let name = XMPPMechanism::from_str(mechanism.name()).map_err(ProtocolError::Parsers)?;
+        stream.send_stanza(Auth { mechanism: name, data: mechanism.initial() }).await?;
+        loop {
+            match stream.next().await {
+                Some(Ok(Packet::Stanza(stanza))) => {
+                    if let Ok(challenge) = Challenge::try_from(stanza.clone()) {
+                        let data = mechanism.response(&challenge.data).map_err(AuthError::Sasl)?;
+                        stream.send_stanza(Response { data }).await?;
+                    } else if Success::try_from(stanza.clone()).is_ok() {
+                        return Ok(stream.into_inner());
+                    } else if let Ok(failure) = Failure::try_from(stanza) {
+                        return Err(Error::Auth(AuthError::Fail(failure.defined_condition)));
+                    }
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e),
+                None => return Err(Error::Disconnected),
+            }
+        }
+    }
+    Err(AuthError::NoMechanism.into())
+}
+
+/// Bind do recurso, como o tokio-xmpp.
+async fn bind(stream: &mut Stream) -> Result<(), Error> {
+    if !stream.stream_features.can_bind() {
+        return Ok(());
+    }
+    const ID: &str = "resource-bind";
+    let resource = stream.jid.resource().map(|r| r.to_string());
+    stream.send_stanza(Iq::from_set(ID, BindQuery::new(resource))).await?;
+    loop {
+        match stream.next().await {
+            Some(Ok(Packet::Stanza(stanza))) => match Iq::try_from(stanza) {
+                Ok(iq) if iq.id == ID => match iq.payload {
+                    IqType::Result(payload) => {
+                        if let Some(bound) = payload.and_then(|p| BindResponse::try_from(p).ok()) {
+                            stream.jid = bound.into();
+                        }
+                        return Ok(());
+                    }
+                    _ => return Err(ProtocolError::InvalidBindResponse.into()),
+                },
+                _ => {}
+            },
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Err(Error::Disconnected),
+        }
+    }
+}
+
+fn offers_sm(stream: &Stream) -> bool {
+    stream.stream_features.0.get_child("sm", SM).is_some()
+}
+
+/// Contagem da XEP-0198 (os dois lados contam as stanzas que recebem).
+struct Sm {
+    /// Identificação para pedir a sessão de volta (`None`: só confirmações).
+    id: Option<String>,
+    /// Quanto o servidor guarda a sessão (s).
+    max: u64,
+    /// Stanzas recebidas (o `h` que mandamos).
+    inbound: u32,
+    /// Stanzas enviadas.
+    outbound: u32,
+    /// Enviadas e ainda não confirmadas, com o número de cada uma.
+    unacked: VecDeque<(u32, Element, DateTime<Utc>)>,
+    /// `<r/>` mandado e ainda sem `<a/>`.
+    asked: Option<Instant>,
+}
+
+impl Sm {
+    fn acked(&mut self, h: u32) {
+        while let Some((n, _, _)) = self.unacked.front() {
+            // Contagem circular (volta a 0 depois de 2^32).
+            if h.wrapping_sub(*n) < 1 << 31 {
+                self.unacked.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn is_stanza(el: &Element) -> bool {
+    matches!(el.name(), "message" | "presence" | "iq")
+}
+
+fn ack(h: u32) -> Element {
+    Element::builder("a", SM).attr("h", h.to_string()).build()
+}
+
+/// Liga a retomada. Stanzas que chegarem antes da resposta vão para `early`.
+async fn enable(stream: &mut Stream, early: &mut Vec<Element>) -> Option<Sm> {
+    if !offers_sm(stream) {
+        crate::log("conexão principal: o servidor não oferece retomada de sessão (XEP-0198)");
+        return None;
+    }
+    let request = Element::builder("enable", SM).attr("resume", "true").attr("max", SM_MAX.to_string()).build();
+    if stream.send(Packet::Stanza(request)).await.is_err() {
+        return None;
+    }
+    let answer = time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Packet::Stanza(el))) if el.is("enabled", SM) || el.is("failed", SM) => return Some(el),
+                Some(Ok(Packet::Stanza(el))) => early.push(el),
+                Some(Ok(_)) => {}
+                _ => return None,
+            }
+        }
     })
+    .await
+    .ok()
+    .flatten();
+    let Some(el) = answer else {
+        crate::log("conexão principal: retomada de sessão sem resposta do servidor; segue sem ela");
+        return None;
+    };
+    if el.is("failed", SM) {
+        crate::log(&format!("conexão principal: o servidor recusou a retomada de sessão ({})", String::from(&el)));
+        return None;
+    }
+    let id = el.attr("id").filter(|_| matches!(el.attr("resume"), Some("true" | "1"))).map(str::to_string);
+    let max = el.attr("max").and_then(|m| m.parse().ok()).unwrap_or(300);
+    match &id {
+        Some(_) => crate::log(&format!("conexão principal: sessão retomável ligada (XEP-0198), o servidor guarda por {max} s")),
+        None => crate::log("conexão principal: confirmações ligadas (XEP-0198), sem retomada"),
+    }
+    Some(Sm { id, max, inbound: 0, outbound: 0, unacked: VecDeque::new(), asked: None })
+}
+
+enum ResumeError {
+    /// O servidor não tem mais a sessão (ou recusou o login).
+    Refused(String),
+    /// Sem rede ou sem resposta: dá para tentar de novo.
+    Net(String),
+}
+
+/// Pede a sessão anterior. Devolve o fluxo e quantas das nossas o servidor tinha.
+async fn try_resume(ctx: &Ctx, sm: &Sm) -> Result<(Stream, u32), ResumeError> {
+    let Some(id) = &sm.id else { return Err(ResumeError::Refused("sessão sem identificação".into())) };
+    let mut stream = open(&ctx.server, &ctx.jid, &ctx.password).await.map_err(|e| match e {
+        Error::Auth(e) => ResumeError::Refused(format!("login: {e:?}")),
+        e => ResumeError::Net(e.to_string()),
+    })?;
+    if !offers_sm(&stream) {
+        return Err(ResumeError::Refused("o servidor não oferece mais".into()));
+    }
+    let request = Element::builder("resume", SM).attr("h", sm.inbound.to_string()).attr("previd", id.as_str()).build();
+    stream.send(Packet::Stanza(request)).await.map_err(|e| ResumeError::Net(e.to_string()))?;
+    loop {
+        match stream.next().await {
+            Some(Ok(Packet::Stanza(el))) if el.is("resumed", SM) => {
+                let h = el.attr("h").and_then(|h| h.parse().ok()).unwrap_or(sm.outbound);
+                return Ok((stream, h));
+            }
+            Some(Ok(Packet::Stanza(el))) if el.is("failed", SM) => return Err(ResumeError::Refused(String::from(&el))),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(ResumeError::Net(e.to_string())),
+            None => return Err(ResumeError::Net("conexão fechada".into())),
+        }
+    }
+}
+
+enum Retry {
+    /// O app saiu da tela no meio: fica estacionada.
+    Parked,
+    /// Desistiu: o Prose recebe a queda.
+    Failed(String),
+}
+
+/// Retoma a sessão, tentando de novo enquanto faltar rede.
+async fn reconnect(ctx: &Ctx, sm: &mut Sm, park: &mut watch::Receiver<bool>, since: Instant) -> Result<Stream, Retry> {
+    for (i, wait) in RETRY.iter().enumerate() {
+        if *wait > 0 {
+            tokio::select! {
+                _ = time::sleep(Duration::from_secs(*wait)) => {}
+                _ = park.changed() => {}
+            }
+        }
+        if *park.borrow() {
+            return Err(Retry::Parked);
+        }
+        if since.elapsed().as_secs() + 30 >= sm.max {
+            crate::log(&format!("conexão principal: a sessão guardada no servidor já venceu ({} s); entrando do zero", sm.max));
+            return Err(Retry::Failed(format!("{RESUME_REFUSED}: venceu")));
+        }
+        let started = Instant::now();
+        match time::timeout(Duration::from_secs(30), try_resume(ctx, sm)).await {
+            Ok(Ok((mut stream, h))) => {
+                let before = sm.unacked.len();
+                sm.acked(h);
+                let mut resent = 0;
+                for (_, el, _) in &sm.unacked {
+                    if stream.send(Packet::Stanza(el.clone())).await.is_err() {
+                        break;
+                    }
+                    resent += 1;
+                }
+                crate::log(&format!(
+                    "conexão principal: sessão retomada (XEP-0198) em {} ms, {} s depois de sair; sem entrar de novo nas salas; reenviei {resent} de {before} nossa(s)",
+                    started.elapsed().as_millis(),
+                    since.elapsed().as_secs(),
+                ));
+                return Ok(stream);
+            }
+            Ok(Err(ResumeError::Refused(why))) => {
+                crate::log(&format!("conexão principal: retomada de sessão recusada ({why}); entrando do zero"));
+                return Err(Retry::Failed(format!("{RESUME_REFUSED}: {why}")));
+            }
+            Ok(Err(ResumeError::Net(e))) => {
+                let next = RETRY.get(i + 1).map_or("desisto".to_string(), |s| format!("nova tentativa em {s} s"));
+                crate::log(&format!("conexão principal: retomada sem rede ({e}); {next}"));
+            }
+            Err(_) => {
+                let next = RETRY.get(i + 1).map_or("desisto".to_string(), |s| format!("nova tentativa em {s} s"));
+                crate::log(&format!("conexão principal: retomada sem resposta em 30 s; {next}"));
+            }
+        }
+    }
+    Err(Retry::Failed("sem rede para retomar a sessão".into()))
 }
 
 #[async_trait]
@@ -80,33 +416,44 @@ impl ConnectorTrait for Connector {
             Some((host, port)) => format!("login {}: servidor manual {host}:{port}", jid.to_bare()),
             None => format!("login {}: servidor pelo DNS (SRV)", jid.to_bare()),
         });
-        let mut client = init_client(jid, password, &self.server);
-        client.set_reconnect(false);
-
-        while let Some(event) = client.next().await {
-            match event {
-                Event::Disconnected(Error::Auth(e)) => {
-                    // Só "not-authorized" é senha errada; o resto (conta
-                    // desativada, servidor segurando por tentativas demais,
-                    // erro no SCRAM daqui) aparece com o motivo.
-                    crate::log(&format!("login recusado: {e:?}"));
-                    return Err(auth_error(e));
-                }
-                Event::Disconnected(e) => return Err(ConnectionError::Generic { msg: e.to_string() }),
-                Event::Online { .. } => break,
-                Event::Stanza(stanza) => {
-                    return Err(ConnectionError::Generic {
-                        msg: format!("Received unexpected stanza {:?}", stanza),
-                    });
-                }
+        let server = server_config(&self.server);
+        let jid: Jid = jid.clone().into();
+        let mut stream = match open(&server, &jid, &password).await {
+            Ok(s) => s,
+            Err(Error::Auth(e)) => {
+                // Só "not-authorized" é senha errada; o resto (conta
+                // desativada, servidor segurando por tentativas demais,
+                // erro no SCRAM daqui) aparece com o motivo.
+                crate::log(&format!("login recusado: {e:?}"));
+                return Err(auth_error(e));
             }
-        }
-        Ok(Box::new(Connection::new(client, event_handler, self.leaving.clone(), self.keys.clone())))
+            Err(e) => return Err(ConnectionError::Generic { msg: e.to_string() }),
+        };
+        bind(&mut stream).await.map_err(|e| ConnectionError::Generic { msg: e.to_string() })?;
+        let mut early = Vec::new();
+        let sm = enable(&mut stream, &mut early).await;
+        self.link.resumable.store(sm.as_ref().is_some_and(|s| s.id.is_some()), Ordering::SeqCst);
+        self.link.live.store(true, Ordering::SeqCst);
+        let ctx = Ctx {
+            server,
+            jid,
+            password,
+            link: self.link.clone(),
+            keys: self.keys.clone(),
+            event_handler: Arc::new(event_handler),
+            sender: Arc::new(mpsc::unbounded_channel().0),
+            closed: Arc::new(AtomicBool::new(false)),
+            leaving: self.leaving.clone(),
+            hold: Arc::new(Mutex::new(None)),
+        };
+        // Mensagens da conexão anterior que o servidor não confirmou (a
+        // retomada foi recusada): conferidas no arquivo e reenviadas se faltarem.
+        let pending = take_pending(&ctx.jid);
+        Ok(Box::new(Connection::new(ctx, stream, sm, early, pending, self.leaving.clone())))
     }
 }
 
-fn auth_error(e: tokio_xmpp::AuthError) -> ConnectionError {
-    use tokio_xmpp::AuthError;
+fn auth_error(e: AuthError) -> ConnectionError {
     use tokio_xmpp::parsers::sasl::DefinedCondition as C;
     let msg = match e {
         AuthError::Fail(C::NotAuthorized) => return ConnectionError::InvalidCredentials,
@@ -123,6 +470,557 @@ fn auth_error(e: tokio_xmpp::AuthError) -> ConnectionError {
     ConnectionError::Generic { msg }
 }
 
+/// O que a tarefa da conexão precisa para conversar com o Prose e para retomar.
+#[derive(Clone)]
+struct Ctx {
+    server: ServerConfig,
+    jid: Jid,
+    password: SecretString,
+    link: Link,
+    keys: Arc<crate::omemo_keys::Keys>,
+    event_handler: Arc<ConnectionEventHandler>,
+    sender: Arc<UnboundedSender<Packet>>,
+    /// O fim já foi avisado ao Prose (pela tarefa ou por `disconnect`).
+    closed: Arc<AtomicBool>,
+    /// A sessão pediu o fim: o que ficou sem confirmação não é conferido depois.
+    leaving: Leaving,
+    /// Relógios do Prose parados até esse instante (sem conexão, ou logo
+    /// depois de retomar). `None`: correndo.
+    hold: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Ctx {
+    fn hold_until(&self, until: Option<Instant>) {
+        if let Ok(mut h) = self.hold.lock() {
+            *h = until;
+        }
+    }
+
+    fn offline(&self) {
+        self.link.live.store(false, Ordering::SeqCst);
+        // Bem longe: só a volta solta os relógios.
+        self.hold_until(Some(Instant::now() + Duration::from_secs(10 * 365 * 24 * 3600)));
+    }
+
+    fn online(&self) {
+        self.link.live.store(true, Ordering::SeqCst);
+        self.hold_until(Some(Instant::now() + GRACE));
+    }
+
+    fn timers_running(&self) -> bool {
+        self.hold.lock().map_or(true, |h| h.is_none_or(|t| Instant::now() >= t))
+    }
+
+    /// Avisa o Prose da queda (uma vez só).
+    async fn report(&self, msg: String) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.link.live.store(false, Ordering::SeqCst);
+        (self.event_handler)(
+            Box::new(Connection::with_sender(self.sender.clone())),
+            ConnectionEvent::Disconnected { error: Some(ConnectionError::Generic { msg }) },
+        )
+        .await;
+    }
+
+    /// Entrega ao Prose, com os ajustes que ele precisa para ler.
+    async fn deliver(&self, mut stanza: Element) {
+        if fix_omemo_prekey(&mut stanza) > 0 && !PREKEY_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::log("OMEMO: prekey=\"0\"/\"1\" (Monal e clientes de iOS) trocado por false/true para o Prose ler");
+        }
+        // Mensagem OMEMO que já abriu: não é aberta de novo.
+        self.keys.note(&mut stanza);
+        // Retirada no formato atual (Gajim, Conversations): o Prose só lê o antigo.
+        if retract_incoming(&mut stanza) > 0 && !RETRACT_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::log("retirada no formato novo (message-retract:1) convertida para o Prose ler");
+        }
+        // O Prose não guarda o marcador de figurinha (XEP-0449).
+        if crate::sticker::scan(&stanza) && !STICKER_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::log("figurinha recebida (XEP-0449): marcador anotado");
+        }
+        let conn = Connection::with_sender(self.sender.clone());
+        (self.event_handler)(Box::new(conn), ConnectionEvent::Stanza(stanza)).await;
+    }
+}
+
+/// A conexão: lê, escreve, confirma (XEP-0198) e, quando o socket cai ou o
+/// app sai da tela, guarda a contagem e retoma a sessão depois.
+async fn run(
+    ctx: Ctx,
+    stream: Stream,
+    mut sm: Option<Sm>,
+    early: Vec<Element>,
+    pending: Vec<Pending>,
+    mut rx: UnboundedReceiver<Packet>,
+) {
+    for el in early {
+        ctx.deliver(el).await;
+    }
+    let mut stream = Some(stream);
+    let mut check = Check::start(pending);
+    if let (Some(c), Some(s)) = (check.as_mut(), stream.as_mut()) {
+        for q in c.queries() {
+            if let Err(e) = send_counted(s, &mut sm, q).await {
+                crate::log(&format!("conferência no arquivo: a consulta não saiu ({e})"));
+            }
+        }
+    }
+    let mut park = ctx.link.subscribe();
+    // Quando o socket foi embora (queda ou estacionada).
+    let mut gone_at = Instant::now();
+    let mut tick = time::interval(Duration::from_secs(2));
+    let mut last_in = Instant::now();
+    // Stanzas que chegaram logo depois de retomar (o que o servidor guardou).
+    let mut replay: Option<(Instant, u32)> = None;
+    loop {
+        let resumable = sm.as_ref().is_some_and(|s| s.id.is_some());
+        if *park.borrow_and_update() && resumable {
+            if let Some(mut s) = stream.take() {
+                // Confirma o que já chegou e fecha o socket sem `</stream>`: o
+                // servidor guarda a sessão para a volta.
+                let h = sm.as_ref().map_or(0, |s| s.inbound);
+                let _ = time::timeout(Duration::from_secs(2), async {
+                    let _ = s.send(Packet::Stanza(ack(h))).await;
+                    let _ = s.close().await;
+                })
+                .await;
+                ctx.offline();
+                gone_at = Instant::now();
+                crate::log("conexão principal estacionada: a sessão fica guardada no servidor para a volta");
+            }
+            if park.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
+        let Some(s) = stream.as_mut() else {
+            let Some(state) = sm.as_mut() else { break };
+            match reconnect(&ctx, state, &mut park, gone_at).await {
+                Ok(new) => {
+                    stream = Some(new);
+                    state.asked = None;
+                    ctx.online();
+                    last_in = Instant::now();
+                    replay = Some((Instant::now(), 0));
+                }
+                Err(Retry::Parked) => {}
+                Err(Retry::Failed(why)) => {
+                    stash(&ctx, &mut sm, &mut check, &mut rx);
+                    ctx.report(why).await;
+                    break;
+                }
+            }
+            continue;
+        };
+        // Motivo da queda, se o socket foi embora nesta volta.
+        let mut lost: Option<String> = None;
+        tokio::select! {
+            biased;
+            changed = park.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            packet = s.next() => match packet {
+                Some(Ok(Packet::Stanza(el))) => {
+                    last_in = Instant::now();
+                    match sm.as_mut() {
+                        Some(state) if el.ns() == SM => {
+                            if el.name() == "r" {
+                                if let Err(e) = s.send(Packet::Stanza(ack(state.inbound))).await {
+                                    lost = Some(e.to_string());
+                                }
+                            } else if el.name() == "a" {
+                                if let Some(h) = el.attr("h").and_then(|h| h.parse().ok()) {
+                                    state.acked(h);
+                                }
+                                state.asked = None;
+                            }
+                        }
+                        _ => {
+                            if let Some(state) = sm.as_mut() {
+                                if is_stanza(&el) {
+                                    state.inbound = state.inbound.wrapping_add(1);
+                                }
+                            }
+                            if let Some((_, n)) = replay.as_mut() {
+                                *n += 1;
+                            }
+                            // Respostas da conferência no arquivo ficam aqui.
+                            if !check.as_mut().is_some_and(|c| c.take(&el)) {
+                                ctx.deliver(el).await;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Packet::Text(_))) => last_in = Instant::now(),
+                Some(Ok(Packet::StreamEnd)) => lost = Some("o servidor encerrou o fluxo".into()),
+                Some(Ok(Packet::StreamStart(_))) => lost = Some("início de fluxo inesperado".into()),
+                Some(Err(e)) => lost = Some(e.to_string()),
+                None => lost = Some("conexão fechada".into()),
+            },
+            packet = rx.recv() => match packet {
+                None => break,
+                Some(Packet::StreamEnd) => {
+                    let _ = time::timeout(Duration::from_secs(2), s.send(Packet::StreamEnd)).await;
+                    break;
+                }
+                Some(Packet::Stanza(el)) => {
+                    if let Err(e) = send_counted(s, &mut sm, el).await {
+                        lost = Some(e);
+                    }
+                }
+                Some(other) => {
+                    if let Err(e) = s.send(other).await {
+                        lost = Some(e.to_string());
+                    }
+                }
+            },
+            _ = tick.tick() => {
+                // Pedimos confirmação e nada chegou: o socket morreu calado.
+                if let Some(t) = sm.as_ref().and_then(|s| s.asked) {
+                    if t.elapsed() >= SILENT_DEAD && last_in <= t {
+                        lost = Some(format!("{} s sem resposta do servidor", SILENT_DEAD.as_secs()));
+                    }
+                }
+                if let Some((t, n)) = replay {
+                    if t.elapsed() >= Duration::from_secs(5) {
+                        crate::log(&format!("conexão principal: {n} stanza(s) do servidor nos primeiros 5 s depois de retomar"));
+                        replay = None;
+                    }
+                }
+                if let Some(c) = check.as_mut() {
+                    for el in c.poll() {
+                        if let Err(e) = send_counted(s, &mut sm, el).await {
+                            lost = Some(e);
+                            break;
+                        }
+                    }
+                    if c.done() {
+                        check = None;
+                    }
+                }
+            }
+        }
+        let Some(why) = lost else { continue };
+        if ctx.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        if resumable {
+            crate::log(&format!("conexão principal caiu ({why}); retomando a sessão"));
+            stream = None;
+            gone_at = Instant::now();
+            ctx.offline();
+            continue;
+        }
+        stash(&ctx, &mut sm, &mut check, &mut rx);
+        ctx.report(why).await;
+        break;
+    }
+    // Ping sem resposta (o Prose fecha) ou fim de outro jeito que não foi pedido.
+    stash(&ctx, &mut sm, &mut check, &mut rx);
+}
+
+/// Envia contando (XEP-0198); a primeira sem confirmação leva um `<r/>` junto.
+async fn send_counted(s: &mut Stream, sm: &mut Option<Sm>, el: Element) -> Result<(), String> {
+    if let Some(state) = sm.as_mut() {
+        if is_stanza(&el) {
+            state.outbound = state.outbound.wrapping_add(1);
+            state.unacked.push_back((state.outbound, el.clone(), Utc::now()));
+        }
+    }
+    s.send(Packet::Stanza(el)).await.map_err(|e| e.to_string())?;
+    if let Some(state) = sm.as_mut() {
+        if state.asked.is_none() && !state.unacked.is_empty() {
+            state.asked = Some(Instant::now());
+            s.send(Packet::Stanza(Element::builder("r", SM).build())).await.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+// --- Conferência no arquivo (MAM) do que ficou sem confirmação ---------------
+//
+// Quando a retomada é recusada, o servidor não diz quais das nossas chegaram.
+// As mensagens sem confirmação ficam guardadas aqui e, no login seguinte da
+// mesma conta, o app consulta o arquivo (o nosso, nas conversas; o da sala, nas
+// salas) perto da hora do envio. Achou a mesma identificação: chegou. Não
+// achou: vai de novo, com a mesma identificação (quem recebe descarta repetida).
+
+const MAM: &str = "urn:xmpp:mam:2";
+const QUERY_PREFIX: &str = "rs-confere-";
+/// Sem resposta do arquivo nesse tempo: reenvia (repetida não aparece).
+const CHECK_WAIT: Duration = Duration::from_secs(20);
+/// Sala que ainda não entrou: espera isso antes de reenviar mesmo assim.
+const ROOM_WAIT: Duration = Duration::from_secs(60);
+
+/// Mensagem nossa sem confirmação do servidor.
+struct Pending {
+    el: Element,
+    at: DateTime<Utc>,
+    /// Saiu pelo socket (senão nem chegou a sair: reenvia sem consultar).
+    sent: bool,
+}
+
+/// Por conta (endereço sem recurso).
+static PENDING: Mutex<Vec<(String, Vec<Pending>)>> = Mutex::new(Vec::new());
+
+fn bare(jid: &str) -> &str {
+    jid.split('/').next().unwrap_or(jid)
+}
+
+/// Mensagem que vale conferir (não estado de digitação nem recibo).
+fn worth(el: &Element) -> bool {
+    el.name() == "message"
+        && el.children().any(|c| matches!(c.name(), "body" | "encrypted" | "reactions" | "retract" | "apply-to"))
+}
+
+/// Sala da mensagem, se for de grupo.
+fn room_of(el: &Element) -> Option<String> {
+    (el.attr("type") == Some("groupchat")).then(|| bare(el.attr("to").unwrap_or_default()).to_string())
+}
+
+/// Identificações da mensagem (atributo e XEP-0359).
+fn ids_of(el: &Element) -> Vec<String> {
+    let mut ids: Vec<String> = el.attr("id").map(str::to_string).into_iter().collect();
+    if let Some(o) = el.get_child("origin-id", "urn:xmpp:sid:0").and_then(|o| o.attr("id")) {
+        ids.push(o.to_string());
+    }
+    ids
+}
+
+/// Guarda o que ficou sem confirmação para o próximo login da conta.
+fn stash(ctx: &Ctx, sm: &mut Option<Sm>, check: &mut Option<Check>, rx: &mut UnboundedReceiver<Packet>) {
+    let mut items = check.take().map(|c| c.into_items()).unwrap_or_default();
+    if let Some(state) = sm.as_mut() {
+        items.extend(state.unacked.drain(..).filter(|(_, el, _)| worth(el)).map(|(_, el, at)| Pending { el, at, sent: true }));
+    }
+    while let Ok(p) = rx.try_recv() {
+        if let Packet::Stanza(el) = p {
+            if worth(&el) {
+                items.push(Pending { el, at: Utc::now(), sent: false });
+            }
+        }
+    }
+    if items.is_empty() || ctx.leaving.load(Ordering::SeqCst) {
+        return;
+    }
+    crate::log(&format!(
+        "conexão principal: {} mensagem(ns) nossa(s) sem confirmação do servidor; confiro no arquivo ao entrar de novo",
+        items.len()
+    ));
+    let account = ctx.jid.to_bare().to_string();
+    if let Ok(mut all) = PENDING.lock() {
+        match all.iter_mut().find(|(a, _)| *a == account) {
+            Some((_, list)) => list.extend(items),
+            None => all.push((account, items)),
+        }
+    }
+}
+
+fn take_pending(jid: &Jid) -> Vec<Pending> {
+    let account = jid.to_bare().to_string();
+    let Ok(mut all) = PENDING.lock() else { return Vec::new() };
+    match all.iter().position(|(a, _)| *a == account) {
+        Some(i) => all.remove(i).1,
+        None => Vec::new(),
+    }
+}
+
+/// Uma consulta ao arquivo: o nosso (`None`) ou o de uma sala.
+struct Query {
+    id: String,
+    archive: Option<String>,
+    done: bool,
+    /// Respondeu com erro (sem arquivo, por exemplo): o que é dela vai de novo.
+    blind: bool,
+}
+
+struct Check {
+    /// Esperando o veredito do arquivo.
+    items: Vec<Pending>,
+    queries: Vec<Query>,
+    /// Identificações achadas no arquivo.
+    found: HashSet<String>,
+    /// Decididas para reenviar, esperando a sala entrar (as de conversa saem logo).
+    missing: Vec<Element>,
+    /// Salas em que já entramos nesta conexão.
+    joined: HashSet<String>,
+    started: Instant,
+    decided: bool,
+    arrived: usize,
+    resent: usize,
+}
+
+impl Check {
+    fn start(items: Vec<Pending>) -> Option<Check> {
+        if items.is_empty() {
+            return None;
+        }
+        let sent = items.iter().filter(|p| p.sent).count();
+        crate::log(&format!(
+            "conferência no arquivo: {} mensagem(ns) da conexão anterior sem confirmação ({} não chegaram a sair); consultando o servidor",
+            items.len(),
+            items.len() - sent
+        ));
+        let mut c = Check {
+            items: Vec::new(),
+            queries: Vec::new(),
+            found: HashSet::new(),
+            missing: Vec::new(),
+            joined: HashSet::new(),
+            started: Instant::now(),
+            decided: false,
+            arrived: 0,
+            resent: 0,
+        };
+        for p in items {
+            if !p.sent {
+                c.missing.push(p.el);
+                continue;
+            }
+            let archive = room_of(&p.el);
+            if !c.queries.iter().any(|q| q.archive == archive) {
+                let id = format!("{QUERY_PREFIX}{}", c.queries.len() + 1);
+                c.queries.push(Query { id, archive, done: false, blind: false });
+            }
+            c.items.push(p);
+        }
+        Some(c)
+    }
+
+    /// As consultas, uma por arquivo, da hora da primeira à da última mensagem
+    /// (com folga para relógios diferentes).
+    fn queries(&self) -> Vec<Element> {
+        self.queries
+            .iter()
+            .map(|q| {
+                let mine = self.items.iter().filter(|p| room_of(&p.el) == q.archive);
+                let (mut start, mut end) = (Utc::now(), DateTime::<Utc>::MIN_UTC);
+                for p in mine {
+                    start = start.min(p.at);
+                    end = end.max(p.at);
+                }
+                let start = start - chrono::Duration::minutes(5);
+                let end = end + chrono::Duration::minutes(10);
+                mam_query(&q.id, q.archive.as_deref(), start, end)
+            })
+            .collect()
+    }
+
+    /// Resposta da conferência: fica aqui, não vai para o Prose.
+    fn take(&mut self, el: &Element) -> bool {
+        if el.name() == "presence" {
+            // Entramos na sala (status 110: somos nós).
+            let me = el
+                .get_child("x", "http://jabber.org/protocol/muc#user")
+                .is_some_and(|x| x.children().any(|c| c.name() == "status" && c.attr("code") == Some("110")));
+            if me && el.attr("type").is_none() {
+                if let Some(from) = el.attr("from") {
+                    self.joined.insert(bare(from).to_string());
+                }
+            }
+            return false;
+        }
+        if el.name() == "message" {
+            let Some(result) = el.get_child("result", MAM) else { return false };
+            if !result.attr("queryid").is_some_and(|q| q.starts_with(QUERY_PREFIX)) {
+                return false;
+            }
+            let inner = result
+                .get_child("forwarded", "urn:xmpp:forward:0")
+                .and_then(|f| f.get_child("message", ns::JABBER_CLIENT));
+            if let Some(m) = inner {
+                self.found.extend(ids_of(m));
+            }
+            return true;
+        }
+        if el.name() == "iq" {
+            let Some(q) = self.queries.iter_mut().find(|q| el.attr("id") == Some(q.id.as_str())) else { return false };
+            q.done = true;
+            q.blind = el.attr("type") != Some("result");
+            if q.blind {
+                crate::log(&format!(
+                    "conferência no arquivo: {} sem resposta útil ({}); reenvio o que é dele",
+                    q.archive.as_deref().unwrap_or("nosso arquivo"),
+                    String::from(el).chars().take(200).collect::<String>()
+                ));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// O que já pode ir de novo.
+    fn poll(&mut self) -> Vec<Element> {
+        if !self.decided && (self.queries.iter().all(|q| q.done) || self.started.elapsed() >= CHECK_WAIT) {
+            self.decided = true;
+            for p in std::mem::take(&mut self.items) {
+                let archive = room_of(&p.el);
+                let q = self.queries.iter().find(|q| q.archive == archive);
+                let checked = q.is_some_and(|q| q.done && !q.blind);
+                if checked && ids_of(&p.el).iter().any(|id| self.found.contains(id)) {
+                    self.arrived += 1;
+                } else {
+                    self.missing.push(p.el);
+                }
+            }
+        }
+        let late = self.started.elapsed() >= ROOM_WAIT;
+        let (out, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.missing)
+            .into_iter()
+            .partition(|el| room_of(el).is_none_or(|r| late || self.joined.contains(&r)));
+        self.missing = wait;
+        self.resent += out.len();
+        if self.done() {
+            crate::log(&format!(
+                "conferência no arquivo: {} mensagem(ns) já tinha(m) chegado, {} reenviada(s)",
+                self.arrived, self.resent
+            ));
+        }
+        out
+    }
+
+    fn done(&self) -> bool {
+        self.decided && self.missing.is_empty()
+    }
+
+    /// O que ainda não teve veredito nem saiu de novo (a conexão caiu no meio).
+    fn into_items(self) -> Vec<Pending> {
+        let now = Utc::now();
+        let mut items = self.items;
+        items.extend(self.missing.into_iter().map(|el| Pending { el, at: now, sent: false }));
+        items
+    }
+}
+
+fn mam_query(id: &str, to: Option<&str>, start: DateTime<Utc>, end: DateTime<Utc>) -> Element {
+    const DATA: &str = "jabber:x:data";
+    const RSM: &str = "http://jabber.org/protocol/rsm";
+    let field = |var: &str, value: String, hidden: bool| {
+        let mut f = Element::builder("field", DATA).attr("var", var);
+        if hidden {
+            f = f.attr("type", "hidden");
+        }
+        f.append(Element::builder("value", DATA).append(value).build()).build()
+    };
+    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let form = Element::builder("x", DATA)
+        .attr("type", "submit")
+        .append(field("FORM_TYPE", MAM.to_string(), true))
+        .append(field("start", stamp(start), false))
+        .append(field("end", stamp(end), false))
+        .build();
+    let set = Element::builder("set", RSM).append(Element::builder("max", RSM).append("100".to_string()).build()).build();
+    let query = Element::builder("query", MAM).attr("queryid", id).append(form).append(set).build();
+    let mut iq = Element::builder("iq", ns::JABBER_CLIENT).attr("type", "set").attr("id", id);
+    if let Some(to) = to {
+        iq = iq.attr("to", to);
+    }
+    iq.append(query).build()
+}
+
 struct Connection {
     sender: Arc<UnboundedSender<Packet>>,
     /// Só na conexão "dona" (a que o Prose guarda); as cópias passadas aos
@@ -132,108 +1030,42 @@ struct Connection {
 
 /// O que só a conexão dona tem: as tarefas e quem avisar quando ela acaba.
 struct Owner {
-    event_handler: Arc<ConnectionEventHandler>,
-    /// O fim já foi avisado ao Prose (pelo leitor ou por `disconnect`).
-    closed: Arc<AtomicBool>,
+    ctx: Ctx,
     /// A sessão pediu o fim (não é queda).
     leaving: Leaving,
-    read: JoinHandle<()>,
-    write: JoinHandle<()>,
+    task: JoinHandle<()>,
     ping: JoinHandle<()>,
     timeout: JoinHandle<()>,
 }
 
 impl Connection {
-    fn new(client: XmppClient, event_handler: ConnectionEventHandler, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let sender = Arc::new(tx);
-        let (mut writer, mut reader) = client.split();
-        let event_handler = Arc::new(event_handler);
-        let closed = Arc::new(AtomicBool::new(false));
+    fn new(mut ctx: Ctx, stream: Stream, sm: Option<Sm>, early: Vec<Element>, pending: Vec<Pending>, leaving: Leaving) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        ctx.sender = Arc::new(tx);
+        let task = task::spawn(run(ctx.clone(), stream, sm, early, pending, rx));
 
-        let read_handle = {
-            let sender = sender.clone();
-            let event_handler = event_handler.clone();
-            let closed = closed.clone();
-            task::spawn(async move {
-                while let Some(event) = reader.next().await {
-                    let conn = Connection::with_sender(sender.clone());
-                    match event {
-                        Event::Disconnected(err) => {
-                            if closed.swap(true, Ordering::SeqCst) {
-                                break;
-                            }
-                            (event_handler)(
-                                Box::new(conn),
-                                ConnectionEvent::Disconnected {
-                                    error: Some(ConnectionError::Generic { msg: err.to_string() }),
-                                },
-                            )
-                            .await;
-                            break;
-                        }
-                        Event::Online { .. } => (),
-                        Event::Stanza(mut stanza) => {
-                            if fix_omemo_prekey(&mut stanza) > 0
-                                && !PREKEY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                            {
-                                crate::log("OMEMO: prekey=\"0\"/\"1\" (Monal e clientes de iOS) trocado por false/true para o Prose ler");
-                            }
-                            // Mensagem OMEMO que já abriu: não é aberta de novo.
-                            keys.note(&mut stanza);
-                            // Retirada no formato atual (Gajim, Conversations): o
-                            // Prose só lê o antigo.
-                            if retract_incoming(&mut stanza) > 0 && !RETRACT_LOGGED.swap(true, Ordering::Relaxed) {
-                                crate::log("retirada no formato novo (message-retract:1) convertida para o Prose ler");
-                            }
-                            // O Prose não guarda o marcador de figurinha (XEP-0449).
-                            if crate::sticker::scan(&stanza) && !STICKER_LOGGED.swap(true, Ordering::Relaxed) {
-                                crate::log("figurinha recebida (XEP-0449): marcador anotado");
-                            }
-                            (event_handler)(Box::new(conn), ConnectionEvent::Stanza(stanza)).await;
-                        }
-                    }
-                }
-            })
-        };
-
-        let write_handle = task::spawn(async move {
-            while let Some(packet) = rx.recv().await {
-                if writer.send(packet).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Os dois relógios que o Prose usa (ping a cada 60 s, prazos a cada 2 s).
+        // Os dois relógios que o Prose usa (ping a cada 60 s, prazos a cada 2 s),
+        // parados enquanto não há socket: senão o ping "sem resposta" derrubaria
+        // a sessão que está sendo retomada.
         let timer = |every: Duration, event: fn() -> ConnectionEvent| {
-            let sender = sender.clone();
-            let event_handler = event_handler.clone();
+            let ctx = ctx.clone();
             task::spawn(async move {
                 let mut interval = time::interval(every);
                 loop {
-                    let conn = Connection::with_sender(sender.clone());
                     interval.tick().await;
-                    let fut = (event_handler)(Box::new(conn), event());
+                    if !ctx.timers_running() {
+                        continue;
+                    }
+                    let conn = Connection::with_sender(ctx.sender.clone());
+                    let fut = (ctx.event_handler)(Box::new(conn), event());
                     task::spawn(async move { fut.await });
                 }
             })
         };
-        let ping_handle = timer(Duration::from_secs(60), || ConnectionEvent::PingTimer);
-        let timeout_handle = timer(Duration::from_secs(2), || ConnectionEvent::TimeoutTimer);
+        let ping = timer(Duration::from_secs(60), || ConnectionEvent::PingTimer);
+        let timeout = timer(Duration::from_secs(2), || ConnectionEvent::TimeoutTimer);
 
-        Connection {
-            sender,
-            owner: Some(Owner {
-                event_handler,
-                closed,
-                leaving,
-                read: read_handle,
-                write: write_handle,
-                ping: ping_handle,
-                timeout: timeout_handle,
-            }),
-        }
+        Connection { sender: ctx.sender.clone(), owner: Some(Owner { ctx, leaving, task, ping, timeout }) }
     }
 
     fn with_sender(sender: Arc<UnboundedSender<Packet>>) -> Self {
@@ -246,20 +1078,20 @@ impl Drop for Connection {
     /// ficavam vivas e cada reconexão somava mais um relógio de ping).
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
-            owner.read.abort();
             owner.ping.abort();
             owner.timeout.abort();
-            // O escritor ainda manda o fim do fluxo; numa conexão morta ele
+            owner.ctx.link.live.store(false, Ordering::SeqCst);
+            // A tarefa ainda manda o fim do fluxo; numa conexão morta ela
             // poderia esperar para sempre.
-            let write = owner.write;
+            let task = owner.task;
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => {
                     rt.spawn(async move {
                         time::sleep(Duration::from_secs(5)).await;
-                        write.abort();
+                        task.abort();
                     });
                 }
-                Err(_) => write.abort(),
+                Err(_) => task.abort(),
             }
         }
     }
@@ -397,16 +1229,17 @@ impl ConnectionTrait for Connection {
         // o Windows avisar), mas não manda o aviso de desconexão: o app ficava
         // "online" sem conexão e nunca entrava de novo. Avisamos aqui.
         let Some(owner) = &self.owner else { return };
-        if owner.closed.swap(true, Ordering::SeqCst) {
+        if owner.ctx.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        owner.ctx.link.live.store(false, Ordering::SeqCst);
         // Fim pedido pelo próprio app: não é queda, ninguém precisa entrar de novo.
         if owner.leaving.load(Ordering::SeqCst) {
             crate::log("conexão principal encerrada pelo app");
             return;
         }
         crate::log("conexão principal fechada pelo Prose (ping sem resposta); avisando para entrar de novo");
-        let fut = (owner.event_handler)(
+        let fut = (owner.ctx.event_handler)(
             Box::new(Connection::with_sender(self.sender.clone())),
             ConnectionEvent::Disconnected {
                 error: Some(ConnectionError::Generic { msg: "o servidor parou de responder (ping sem resposta)".into() }),
@@ -415,5 +1248,89 @@ impl ConnectionTrait for Connection {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(fut);
         }
+    }
+}
+
+#[cfg(test)]
+mod sm_tests {
+    use super::*;
+
+    #[test]
+    fn confirmacao_tira_da_fila() {
+        let mut sm = Sm { id: Some("x".into()), max: 60, inbound: 0, outbound: 0, unacked: VecDeque::new(), asked: None };
+        for n in 1..=5u32 {
+            sm.unacked.push_back((n, Element::builder("iq", ns::JABBER_CLIENT).build(), Utc::now()));
+        }
+        sm.acked(3);
+        assert_eq!(sm.unacked.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(), vec![4, 5]);
+        sm.acked(2);
+        assert_eq!(sm.unacked.len(), 2);
+        // Contagem que deu a volta em 2^32.
+        sm.unacked.clear();
+        sm.unacked.push_back((u32::MAX, Element::builder("iq", ns::JABBER_CLIENT).build(), Utc::now()));
+        sm.unacked.push_back((0, Element::builder("iq", ns::JABBER_CLIENT).build(), Utc::now()));
+        sm.acked(u32::MAX);
+        assert_eq!(sm.unacked.iter().map(|(n, _, _)| *n).collect::<Vec<_>>(), vec![0]);
+    }
+
+    fn msg(id: &str, to: &str, kind: &str) -> Element {
+        Element::builder("message", ns::JABBER_CLIENT)
+            .attr("id", id)
+            .attr("to", to)
+            .attr("type", kind)
+            .append(Element::builder("body", ns::JABBER_CLIENT).append("oi".to_string()).build())
+            .build()
+    }
+
+    fn archived(qid: &str, inner: Element) -> Element {
+        let fwd = Element::builder("forwarded", "urn:xmpp:forward:0").append(inner).build();
+        let result = Element::builder("result", MAM).attr("queryid", qid).attr("id", "x").append(fwd).build();
+        Element::builder("message", ns::JABBER_CLIENT).append(result).build()
+    }
+
+    #[test]
+    fn conferencia_reenvia_so_o_que_falta() {
+        let at = Utc::now();
+        let items = vec![
+            Pending { el: msg("a", "ana@exemplo.org", "chat"), at, sent: true },
+            Pending { el: msg("b", "ana@exemplo.org", "chat"), at, sent: true },
+            Pending { el: msg("c", "sala@conf.exemplo.org", "groupchat"), at, sent: true },
+            Pending { el: msg("d", "bia@exemplo.org", "chat"), at, sent: false },
+        ];
+        let mut c = Check::start(items).unwrap();
+        let qs = c.queries();
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[1].attr("to"), Some("sala@conf.exemplo.org"));
+        // Só "a" está no nosso arquivo; o da sala responde vazio.
+        assert!(c.take(&archived("rs-confere-1", msg("a", "ana@exemplo.org", "chat"))));
+        let fin = |id: &str| Element::builder("iq", ns::JABBER_CLIENT).attr("type", "result").attr("id", id).build();
+        assert!(c.take(&fin("rs-confere-1")));
+        assert!(c.take(&fin("rs-confere-2")));
+        // A da sala espera a entrada na sala.
+        let out: Vec<_> = c.poll().iter().map(|e| e.attr("id").unwrap().to_string()).collect();
+        assert_eq!(out, vec!["b", "d"]);
+        assert!(!c.done());
+        let joined = Element::builder("presence", ns::JABBER_CLIENT)
+            .attr("from", "sala@conf.exemplo.org/eu")
+            .append(
+                Element::builder("x", "http://jabber.org/protocol/muc#user")
+                    .append(Element::builder("status", "http://jabber.org/protocol/muc#user").attr("code", "110").build())
+                    .build(),
+            )
+            .build();
+        assert!(!c.take(&joined));
+        let out: Vec<_> = c.poll().iter().map(|e| e.attr("id").unwrap().to_string()).collect();
+        assert_eq!(out, vec!["c"]);
+        assert!(c.done());
+        assert_eq!((c.arrived, c.resent), (1, 3));
+    }
+
+    #[test]
+    fn recibo_e_digitando_nao_sao_conferidos() {
+        let typing = Element::builder("message", ns::JABBER_CLIENT)
+            .append(Element::builder("composing", "http://jabber.org/protocol/chatstates").build())
+            .build();
+        assert!(!worth(&typing));
+        assert!(worth(&msg("a", "ana@exemplo.org", "chat")));
     }
 }

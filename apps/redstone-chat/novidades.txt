@@ -1,3 +1,5 @@
+• Se a conexão cair por muito tempo, o app confere no servidor se as últimas mensagens chegaram e reenvia só as que faltaram.
+• Sair do app e voltar não entra de novo em todas as salas: a conexão retoma a sessão guardada no servidor (mais rápido e menos dados).
 • Mensagens que chegam com o celular sem rede agora avisam assim que a rede volta.
 • A vigia das duas contas retoma a sessão quando a conexão cai, sem entrar de novo nas salas (menos dados).
 • O app atende você (enviar, reagir) enquanto carrega as conversas, e carrega as particulares primeiro.
