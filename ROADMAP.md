@@ -34,7 +34,6 @@ no arquivo do servidor depois de uma retomada recusada (mais de 1 h fora). Depoi
 se fizer falta:
 
 - fila sem conexão também para correção, reação, figurinha e GIF;
-
 - salas: criar sala, moderação (expulsar e banir) e apelido por sala (este precisa de patch no Prose);
 - do Gajim: respostas rápidas, localização, ícone do app do contato e aniversários;
 - tela dividida (lista e conversa) no Continuum, como na maquete de `Layout/`;
