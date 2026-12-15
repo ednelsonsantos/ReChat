@@ -39,6 +39,8 @@ pub enum Kind {
     Text(String),
     /// Arquivo já copiado para a pasta da fila.
     File(PathBuf),
+    /// Figurinha da biblioteca (fica onde está: a biblioteca não é apagada).
+    Sticker(PathBuf),
     /// Correção da mensagem `target` (id do Prose).
     Edit { target: String, text: String },
     /// Reação `emoji` na mensagem `target`: `on` é o estado querido.
@@ -48,7 +50,7 @@ pub enum Kind {
 impl Kind {
     /// Mensagem nova (com balão próprio na conversa).
     pub fn is_message(&self) -> bool {
-        matches!(self, Kind::Text(_) | Kind::File(_))
+        matches!(self, Kind::Text(_) | Kind::File(_) | Kind::Sticker(_))
     }
 
     fn target(&self) -> Option<&str> {
@@ -89,6 +91,7 @@ fn format_item(i: &Item) -> String {
     let (kind, payload) = match &i.kind {
         Kind::Text(t) => ("T", t.clone()),
         Kind::File(p) => ("F", p.to_string_lossy().into_owned()),
+        Kind::Sticker(p) => ("S", p.to_string_lossy().into_owned()),
         Kind::Edit { target, text } => ("E", format!("{target}\n{text}")),
         Kind::React { target, emoji, on } => ("R", format!("{target}\n{}\n{emoji}", u8::from(*on))),
     };
@@ -106,6 +109,7 @@ fn parse_item(line: &str) -> Option<Item> {
     let kind = match kind {
         "T" => Kind::Text(payload),
         "F" => Kind::File(PathBuf::from(payload)),
+        "S" => Kind::Sticker(PathBuf::from(payload)),
         "E" => {
             let (target, text) = payload.split_once('\n')?;
             Kind::Edit { target: target.into(), text: text.into() }
@@ -253,6 +257,19 @@ impl Queue {
         gone
     }
 
+    pub fn push_sticker(&self, peer: &str, path: &Path, encrypt_new: bool) -> Item {
+        self.push(peer, encrypt_new, Kind::Sticker(path.to_path_buf()))
+    }
+
+    /// Aviso "figurinha enviada" da sessão: sai a primeira figurinha entregue.
+    pub fn confirm_sticker(&self) -> bool {
+        let found = self
+            .load()
+            .into_iter()
+            .find(|it| matches!(it.kind, Kind::Sticker(_)) && IN_FLIGHT.with(|f| f.borrow().contains_key(&it.id)));
+        found.is_some_and(|it| self.remove(&it.id).is_some())
+    }
+
     pub fn push_text(&self, peer: &str, body: &str, encrypt_new: bool) -> Item {
         self.push(peer, encrypt_new, Kind::Text(body.to_string()))
     }
@@ -290,7 +307,7 @@ impl Queue {
         let mut items = self.load();
         let before = items.len();
         items.retain(|it| match &it.kind {
-            Kind::File(p) => p.exists(),
+            Kind::File(p) | Kind::Sticker(p) => p.exists(),
             _ => true,
         });
         if items.len() != before {
@@ -377,6 +394,7 @@ pub fn preview(item: &Item) -> String {
     match &item.kind {
         Kind::Edit { text, .. } => text.clone(),
         Kind::React { emoji, .. } => emoji.clone(),
+        Kind::Sticker(_) => "\u{1F3AD} Figurinha".to_string(),
         Kind::Text(t) => t.clone(),
         Kind::File(p) => {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -507,6 +525,23 @@ mod tests {
         let t = q.push_text("ana@exemplo.org", "oi", true);
         assert!(q.edit_queued(&t.id, "oi!"));
         assert_eq!(q.load()[0].kind, Kind::Text("oi!".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn figurinha_espera_e_sai_com_o_aviso() {
+        let d = dir("s");
+        let q = Queue::new(d.clone());
+        let lib = d.join("abc.png");
+        std::fs::write(&lib, b"png").unwrap();
+        let it = q.push_sticker("ana@exemplo.org", &lib, true);
+        assert!(lib.exists(), "a figurinha fica na biblioteca");
+        CACHE.with(|c| *c.borrow_mut() = None);
+        assert_eq!(q.to_send(), vec![it.clone()]);
+        assert!(!q.confirm_sticker(), "só sai depois de entregue");
+        q.mark_sent(&it.id);
+        assert!(q.confirm_sticker());
+        assert!(q.load().is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

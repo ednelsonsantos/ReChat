@@ -3492,6 +3492,8 @@ fn handle_event(event: Event) {
         Event::Notice(text) => {
             if outqueue_here().confirm_file(&text) {
                 log("fila de envio: anexo enviado, saiu da fila");
+            } else if text == "figurinha enviada" && outqueue_here().confirm_sticker() {
+                log("fila de envio: figurinha enviada, saiu da fila");
             }
             notice(&text)
         }
@@ -3749,7 +3751,22 @@ fn queue_file(peer: &str, path: &std::path::Path, encrypt_new: bool) -> bool {
 /// Balão provisório do item (repetido não entra: mesmo id).
 fn show_queued(item: &outqueue::Item) {
     let encrypted = room_info(&item.peer).is_none() && omemo_on(&item.peer);
-    add_message(&item.peer, outqueue::line(item, encrypted), false);
+    let mut line = outqueue::line(item, encrypted);
+    // Figurinha: o balão já mostra a imagem, da biblioteca.
+    if let outqueue::Kind::Sticker(p) = &item.kind {
+        if let Some(uri) = local_uri(p) {
+            line.body = uri;
+            line.sticker = true;
+        }
+    }
+    add_message(&item.peer, line, false);
+}
+
+fn queue_sticker(peer: &str, path: &std::path::Path, encrypt_new: bool) {
+    let q = outqueue_here();
+    let item = q.push_sticker(peer, path, encrypt_new);
+    log(&format!("fila de envio: figurinha guardada sem conexão ({} na fila)", q.load().len()));
+    show_queued(&item);
 }
 
 /// Os balões da fila da conta (abertura do app, nova conexão, queda).
@@ -3801,6 +3818,7 @@ fn flush_queue() {
         let ok = with_session(|sess| match &item.kind {
             outqueue::Kind::Text(t) => sess.send_message(&item.peer, t, item.encrypt_new),
             outqueue::Kind::File(p) => sess.send_file(&item.peer, p, item.encrypt_new),
+            outqueue::Kind::Sticker(p) => sess.send_sticker(&item.peer, p, item.encrypt_new),
             outqueue::Kind::Edit { target, text } => sess.edit(&item.peer, target, text),
             outqueue::Kind::React { target, emoji, .. } => sess.react(&item.peer, target, emoji),
         });
@@ -5813,7 +5831,7 @@ fn on_message_hold(name: String) {
             let _ = xaml::set_visible(&ui.more_actions, false);
             let _ = xaml::set_visible(&ui.menu_retract, line.mine && !line.id.is_empty());
             let _ = xaml::set_visible(&ui.menu_forward, can_forward(&line));
-            let _ = xaml::set_visible(&ui.menu_save_sticker, line.sticker);
+            let _ = xaml::set_visible(&ui.menu_save_sticker, line.sticker && !line.pending);
             let _ = xaml::set_visible(&ui.menu_edit, can_edit(&line));
             let _ = xaml::set_visible(&ui.message_menu, true);
         }
@@ -6336,9 +6354,13 @@ fn on_sticker_selected() {
             close_stickers();
             let encrypt_new = load_setting(OMEMO_DEFAULT, true) && room_info(&peer).is_none();
             send_reply_quote(&peer, encrypt_new);
-            if is_online() && with_session(|sess| sess.send_sticker(&peer, &entry.path(), encrypt_new)) {
+            if can_send_now() && with_session(|sess| sess.send_sticker(&peer, &entry.path(), encrypt_new)) {
                 sticker::mark_used(&id);
                 notice("enviando a figurinha...");
+            } else if can_queue() {
+                sticker::mark_used(&id);
+                queue_sticker(&peer, &entry.path(), encrypt_new);
+                notice("sem conexão: a figurinha vai quando a conexão voltar");
             } else {
                 notice("sem conexão: a figurinha não foi enviada");
             }
@@ -6677,7 +6699,7 @@ fn poll_gifs() {
             Ok((peer, path, as_sticker)) => {
                 let encrypt_new = load_setting(OMEMO_DEFAULT, true) && room_info(&peer).is_none();
                 send_reply_quote(&peer, encrypt_new);
-                let sent = is_online()
+                let sent = can_send_now()
                     && with_session(|sess| {
                         if as_sticker {
                             sess.send_sticker(&peer, &path, encrypt_new)
@@ -6686,7 +6708,17 @@ fn poll_gifs() {
                         }
                     });
                 if !sent {
-                    notice("sem conexão: o GIF não foi enviado");
+                    // Baixou, mas a conexão caiu nesse meio-tempo: vai para a fila.
+                    if !can_queue() {
+                        notice("sem conexão: o GIF não foi enviado");
+                    } else if as_sticker {
+                        queue_sticker(&peer, &path, encrypt_new);
+                        notice("sem conexão: a figurinha vai quando a conexão voltar");
+                    } else if queue_file(&peer, &path, encrypt_new) {
+                        notice("sem conexão: o GIF vai quando a conexão voltar");
+                    } else {
+                        notice("sem conexão: o GIF não foi enviado");
+                    }
                 } else if as_sticker {
                     notice("Figurinha salva");
                 }

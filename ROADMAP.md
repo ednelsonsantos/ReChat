@@ -17,7 +17,7 @@ Pronto (as tabelas abaixo ficam como registro do plano):
   (`pendentes.txt`) e sobrevivem ao app fechado pelo Windows. Fila de envio sem
   conexão (`outqueue.rs`, `fila-envio.txt`): texto, voz e anexo mandados sem rede
   aparecem com um relógio e saem sozinhos quando a conexão volta, como no Conversations;
-  correção e reação também esperam na fila.
+  correção, reação, figurinha e GIF também esperam na fila.
 - **2B:** ✓✓ de leitura, "digitando", editar, retirar, responder, reações,
   formatação (*negrito*, _itálico_, `código`), bloquear contato, busca e silenciar.
 - **2C:** salas, salas salvas, senha de sala, avisos por sala e OMEMO nas salas fechadas.
@@ -34,7 +34,6 @@ Pronto (as tabelas abaixo ficam como registro do plano):
 no arquivo do servidor depois de uma retomada recusada (mais de 1 h fora). Depois,
 se fizer falta:
 
-- fila sem conexão também para figurinha e GIF;
 - salas: criar sala, moderação (expulsar e banir) e apelido por sala (este precisa de patch no Prose);
 - do Gajim: respostas rápidas, localização, ícone do app do contato e aniversários;
 - tela dividida (lista e conversa) no Continuum, como na maquete de `Layout/`;
