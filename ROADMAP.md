@@ -1,6 +1,6 @@
 # Roadmap do RedstoneChat
 
-## Onde estamos (2026-12-08)
+## Onde estamos (2026-12-15)
 
 O app oficial é o **RedstoneChat** (`apps/redstone-chat`): tela XAML em Rust
 com o Prose como motor, testado no Lumia com xmpp.social.br e isacloud.im. O
@@ -13,7 +13,10 @@ Pronto (as tabelas abaixo ficam como registro do plano):
   retomada de sessão (XEP-0198) na conexão principal e na vigia. O login (SASL e
   bind) passou do tokio-xmpp para o `connector.rs`; quando a retomada é recusada,
   o app confere no arquivo do servidor (MAM) o que ficou sem confirmação e reenvia
-  o que faltou.
+  o que faltou. Essas mensagens sem confirmação ficam guardadas em arquivo
+  (`pendentes.txt`) e sobrevivem ao app fechado pelo Windows. Fila de envio sem
+  conexão (`outqueue.rs`, `fila-envio.txt`): texto, voz e anexo mandados sem rede
+  aparecem com um relógio e saem sozinhos quando a conexão volta, como no Conversations.
 - **2B:** ✓✓ de leitura, "digitando", editar, retirar, responder, reações,
   formatação (*negrito*, _itálico_, `código`), bloquear contato, busca e silenciar.
 - **2C:** salas, salas salvas, senha de sala, avisos por sala e OMEMO nas salas fechadas.
@@ -26,7 +29,11 @@ Pronto (as tabelas abaixo ficam como registro do plano):
 - **2H:** balões, horário, nomes, bolinha de presença, botão voltar, ícones e
   tela de abertura.
 
-**Próximo: testes finais atrás de bugs.** Depois, se fizer falta:
+**Próximo: testes finais atrás de bugs.** Falta validar no aparelho a conferência
+no arquivo do servidor depois de uma retomada recusada (mais de 1 h fora). Depois,
+se fizer falta:
+
+- fila sem conexão também para correção, reação, figurinha e GIF;
 
 - salas: criar sala, moderação (expulsar e banir) e apelido por sala (este precisa de patch no Prose);
 - do Gajim: respostas rápidas, localização, ícone do app do contato e aniversários;

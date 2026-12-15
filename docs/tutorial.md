@@ -94,6 +94,10 @@ Na barra de baixo:
 
 Na sua mensagem, ✓ quer dizer que chegou ao aparelho da pessoa, e ✓✓ azul que ela leu.
 
+**Sem rede.** Texto, mensagem de voz e anexo mandados sem conexão (modo avião, sem sinal, ou com a rede caindo) aparecem na conversa com um **relógio** no lugar do ✓ e o aviso "sem conexão: … vai quando a conexão voltar". Quando a conexão volta, eles saem sozinhos, na ordem, e o relógio dá lugar ao balão normal. A fila fica guardada na pasta da conta, então vale mesmo se o app for fechado ou o celular reiniciar no meio. Para desistir de uma, segure o balão com relógio e toque em … > **Retirar**: ela só sai da fila. Correção, reação, figurinha e GIF ainda pedem conexão.
+
+Se a rede cair logo depois de você mandar, antes de o servidor confirmar, a mensagem também fica guardada em arquivo: na próxima vez que o app entrar, ela é conferida e reenviada se não tiver chegado, mesmo que o Windows tenha fechado o app nesse meio-tempo.
+
 Links no texto são tocáveis e, com a prévia ligada nas Configurações, mostram título e foto da página.
 
 Emojis muito novos, que o Windows 10 Mobile não desenha, aparecem como um parecido (🥰 vira 😍). Quem recebe vê o original.
