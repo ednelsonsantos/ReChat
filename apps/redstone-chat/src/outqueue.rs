@@ -16,6 +16,12 @@
 //! de pé tempo bastante para ter enviado ([`SETTLE`]). Se o app fechar antes,
 //! o item continua no arquivo e vai na próxima conexão. O resto (mensagem que
 //! saiu e não chegou) é com o conector: `connector::Outbox`.
+//!
+//! Correção e reação também esperam aqui, sem balão próprio: o balão da
+//! mensagem mostra a mudança com o relógio ([`Queue::overlay`]). Elas saem do
+//! arquivo quando o Prose devolve a mensagem já com a mudança
+//! ([`Queue::confirm_update`]); a reação guarda o estado querido (ligada ou
+//! desligada), e não a troca, para não desfazer se for mandada duas vezes.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +39,24 @@ pub enum Kind {
     Text(String),
     /// Arquivo já copiado para a pasta da fila.
     File(PathBuf),
+    /// Correção da mensagem `target` (id do Prose).
+    Edit { target: String, text: String },
+    /// Reação `emoji` na mensagem `target`: `on` é o estado querido.
+    React { target: String, emoji: String, on: bool },
+}
+
+impl Kind {
+    /// Mensagem nova (com balão próprio na conversa).
+    pub fn is_message(&self) -> bool {
+        matches!(self, Kind::Text(_) | Kind::File(_))
+    }
+
+    fn target(&self) -> Option<&str> {
+        match self {
+            Kind::Edit { target, .. } | Kind::React { target, .. } => Some(target),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +73,8 @@ pub struct Item {
 thread_local! {
     /// Entregues à sessão nesta conexão: id e quando.
     static IN_FLIGHT: std::cell::RefCell<HashMap<String, Instant>> = std::cell::RefCell::new(HashMap::new());
+    /// Cópia do arquivo lido por último: cada balão desenhado consulta a fila.
+    static CACHE: std::cell::RefCell<Option<(PathBuf, Vec<Item>)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn b64(text: &str) -> String {
@@ -63,6 +89,8 @@ fn format_item(i: &Item) -> String {
     let (kind, payload) = match &i.kind {
         Kind::Text(t) => ("T", t.clone()),
         Kind::File(p) => ("F", p.to_string_lossy().into_owned()),
+        Kind::Edit { target, text } => ("E", format!("{target}\n{text}")),
+        Kind::React { target, emoji, on } => ("R", format!("{target}\n{}\n{emoji}", u8::from(*on))),
     };
     format!("{}\t{}\t{}\t{kind}\t{}\t{}\n", i.id, i.stamp, u8::from(i.encrypt_new), b64(&i.peer), b64(&payload))
 }
@@ -78,9 +106,26 @@ fn parse_item(line: &str) -> Option<Item> {
     let kind = match kind {
         "T" => Kind::Text(payload),
         "F" => Kind::File(PathBuf::from(payload)),
+        "E" => {
+            let (target, text) = payload.split_once('\n')?;
+            Kind::Edit { target: target.into(), text: text.into() }
+        }
+        "R" => {
+            let mut p = payload.splitn(3, '\n');
+            let target = p.next()?.to_string();
+            let on = p.next()? == "1";
+            let emoji = p.next()?.to_string();
+            Kind::React { target, emoji, on }
+        }
         _ => return None,
     };
     (!id.is_empty() && !peer.is_empty()).then_some(Item { id, peer, stamp, encrypt_new, kind })
+}
+
+/// Há correção ou reação na fila lida por último? Conferência barata, para
+/// cada balão desenhado não ir procurar a pasta da conta.
+pub fn has_changes() -> bool {
+    CACHE.with(|c| c.borrow().as_ref().is_some_and(|(_, items)| items.iter().any(|it| !it.kind.is_message())))
 }
 
 /// A fila de uma pasta de conta.
@@ -98,10 +143,17 @@ impl Queue {
     }
 
     pub fn load(&self) -> Vec<Item> {
-        std::fs::read_to_string(self.file()).unwrap_or_default().lines().filter_map(parse_item).collect()
+        let file = self.file();
+        if let Some(items) = CACHE.with(|c| c.borrow().as_ref().filter(|(f, _)| *f == file).map(|(_, i)| i.clone())) {
+            return items;
+        }
+        let items: Vec<Item> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(parse_item).collect();
+        CACHE.with(|c| *c.borrow_mut() = Some((file, items.clone())));
+        items
     }
 
     fn save(&self, items: &[Item]) {
+        CACHE.with(|c| *c.borrow_mut() = Some((self.file(), items.to_vec())));
         let result = if items.is_empty() {
             match std::fs::remove_file(self.file()) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -125,6 +177,80 @@ impl Queue {
         items.push(item.clone());
         self.save(&items);
         item
+    }
+
+    /// Correção sem conexão. Uma por mensagem: a nova troca a anterior.
+    pub fn push_edit(&self, peer: &str, target: &str, text: &str) -> Item {
+        let mut items = self.load();
+        items.retain(|it| !matches!(&it.kind, Kind::Edit { target: t, .. } if t == target));
+        self.save(&items);
+        self.push(peer, false, Kind::Edit { target: target.into(), text: text.into() })
+    }
+
+    /// Corrige uma mensagem que ainda está na fila (o texto dela muda).
+    pub fn edit_queued(&self, id: &str, text: &str) -> bool {
+        let mut items = self.load();
+        let Some(it) = items.iter_mut().find(|it| it.id == id && matches!(it.kind, Kind::Text(_))) else { return false };
+        it.kind = Kind::Text(text.into());
+        self.save(&items);
+        true
+    }
+
+    /// Reação sem conexão. Tocar de novo no mesmo emoji antes de sair desfaz:
+    /// o item sai da fila e a função devolve `None`.
+    pub fn push_react(&self, peer: &str, target: &str, emoji: &str, on: bool) -> Option<Item> {
+        let mut items = self.load();
+        let same = |it: &Item| matches!(&it.kind, Kind::React { target: t, emoji: e, .. } if t == target && e == emoji);
+        if items.iter().any(same) {
+            items.retain(|it| !same(it));
+            self.save(&items);
+            return None;
+        }
+        Some(self.push(peer, false, Kind::React { target: target.into(), emoji: emoji.into(), on }))
+    }
+
+    /// Há reação na fila para esta mensagem e este emoji?
+    pub fn react_queued(&self, target: &str, emoji: &str) -> bool {
+        self.load().iter().any(|it| matches!(&it.kind, Kind::React { target: t, emoji: e, .. } if t == target && e == emoji))
+    }
+
+    /// A mensagem como deve aparecer, com as correções e reações da fila
+    /// (e o relógio). `None` se não há nada na fila para ela.
+    pub fn overlay(&self, line: &Line) -> Option<Line> {
+        if line.id.is_empty() {
+            return None;
+        }
+        let items = self.load();
+        let mut out: Option<Line> = None;
+        for it in items.iter().filter(|it| it.kind.target() == Some(line.id.as_str())) {
+            let l = out.get_or_insert_with(|| Line { pending: true, ..line.clone() });
+            match &it.kind {
+                Kind::Edit { text, .. } => {
+                    l.body = text.clone();
+                    l.edited = true;
+                }
+                Kind::React { emoji, on, .. } => set_reaction(&mut l.reactions, emoji, *on),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// O Prose devolveu a mensagem (`Updated` ou ao enviar): saem da fila as
+    /// correções e reações que ela já tem. Devolve quantas saíram.
+    pub fn confirm_update(&self, line: &Line) -> usize {
+        let mut items = self.load();
+        let before = items.len();
+        items.retain(|it| match &it.kind {
+            Kind::Edit { target, text } if *target == line.id => line.body.trim() != text.trim(),
+            Kind::React { target, emoji, on } if *target == line.id => has_mine(&line.reactions, emoji) != *on,
+            _ => true,
+        });
+        let gone = before - items.len();
+        if gone > 0 {
+            self.save(&items);
+        }
+        gone
     }
 
     pub fn push_text(&self, peer: &str, body: &str, encrypt_new: bool) -> Item {
@@ -165,7 +291,7 @@ impl Queue {
         let before = items.len();
         items.retain(|it| match &it.kind {
             Kind::File(p) => p.exists(),
-            Kind::Text(_) => true,
+            _ => true,
         });
         if items.len() != before {
             self.save(&items);
@@ -223,9 +349,34 @@ fn same_upload(queued: &str, sent: &str) -> bool {
     stem(queued) == stem(sent)
 }
 
+fn has_mine(reactions: &[(String, usize, bool)], emoji: &str) -> bool {
+    reactions.iter().any(|(e, _, mine)| e == emoji && *mine)
+}
+
+/// A sua reação `emoji` ligada ou desligada, como o Prose mostraria.
+pub fn set_reaction(reactions: &mut Vec<(String, usize, bool)>, emoji: &str, on: bool) {
+    match reactions.iter().position(|(e, _, _)| e == emoji) {
+        Some(i) if on && !reactions[i].2 => {
+            reactions[i].1 += 1;
+            reactions[i].2 = true;
+        }
+        Some(i) if !on && reactions[i].2 => {
+            reactions[i].1 = reactions[i].1.saturating_sub(1);
+            reactions[i].2 = false;
+            if reactions[i].1 == 0 {
+                reactions.remove(i);
+            }
+        }
+        None if on => reactions.push((emoji.to_string(), 1, true)),
+        _ => {}
+    }
+}
+
 /// Texto do balão provisório.
 pub fn preview(item: &Item) -> String {
     match &item.kind {
+        Kind::Edit { text, .. } => text.clone(),
+        Kind::React { emoji, .. } => emoji.clone(),
         Kind::Text(t) => t.clone(),
         Kind::File(p) => {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -317,6 +468,54 @@ mod tests {
         std::fs::remove_file(p).unwrap();
         assert_eq!(q.to_send(), vec![a]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn msg(id: &str, body: &str, reactions: Vec<(String, usize, bool)>) -> Line {
+        Line { id: id.into(), body: body.into(), reactions, ..line(&Item { id: String::new(), peer: "p".into(), stamp: 0, encrypt_new: false, kind: Kind::Text(String::new()) }, false) }
+    }
+
+    #[test]
+    fn correcao_e_reacao_esperam_e_aparecem_no_balao() {
+        let d = dir("e");
+        let q = Queue::new(d.clone());
+        let original = msg("m1", "oi", vec![("👍".into(), 1, false)]);
+        assert!(q.overlay(&original).is_none());
+
+        q.push_edit("ana@exemplo.org", "m1", "olá");
+        q.push_edit("ana@exemplo.org", "m1", "olá!"); // a nova troca a anterior
+        assert!(q.push_react("ana@exemplo.org", "m1", "👍", true).is_some());
+        assert!(q.push_react("ana@exemplo.org", "m1", "❤", true).is_some());
+        assert!(q.push_react("ana@exemplo.org", "m1", "❤", false).is_none(), "tocar de novo desfaz");
+        assert!(has_changes());
+
+        // App fechado e aberto: vem do arquivo.
+        CACHE.with(|c| *c.borrow_mut() = None);
+        let q = Queue::new(d.clone());
+        assert_eq!(q.load().len(), 2);
+        let shown = q.overlay(&original).unwrap();
+        assert_eq!(shown.body, "olá!");
+        assert!(shown.edited && shown.pending);
+        assert_eq!(shown.reactions, vec![("👍".to_string(), 2, true)]);
+
+        // O Prose devolve a mensagem só com a correção: a reação continua.
+        assert_eq!(q.confirm_update(&msg("m1", "olá!", vec![("👍".into(), 1, false)])), 1);
+        assert_eq!(q.confirm_update(&msg("m1", "olá!", vec![("👍".into(), 2, true)])), 1);
+        assert!(q.load().is_empty());
+        assert!(!d.join("fila-envio.txt").exists());
+
+        // Mensagem ainda na fila: corrigir muda o texto dela.
+        let t = q.push_text("ana@exemplo.org", "oi", true);
+        assert!(q.edit_queued(&t.id, "oi!"));
+        assert_eq!(q.load()[0].kind, Kind::Text("oi!".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reacao_desligada_some_do_balao() {
+        let mut r = vec![("👍".to_string(), 1, true), ("😂".to_string(), 2, true)];
+        set_reaction(&mut r, "👍", false);
+        set_reaction(&mut r, "😂", false);
+        assert_eq!(r, vec![("😂".to_string(), 1, false)]);
     }
 
     #[test]

@@ -2128,6 +2128,15 @@ fn entry_bubble(entries: &[Entry], index: usize) -> String {
     } else {
         line
     };
+    // Correção ou reação na fila sem conexão: o balão já mostra, com o relógio.
+    let overlaid;
+    let line = match outqueue::has_changes().then(|| outqueue_here().overlay(line)).flatten() {
+        Some(l) => {
+            overlaid = l;
+            &overlaid
+        }
+        None => line,
+    };
     if merged_quote(entries, index + 1).is_some() {
         return format!(
             r##"<Border {XMLNS} x:Name="msg{index}" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Visibility="Collapsed"/>"##
@@ -3503,6 +3512,9 @@ fn handle_event(event: Event) {
             STATE.with(|s| s.borrow_mut().omemo_device = Some((fingerprint, devices)));
         }
         Event::Updated { peer, line } => {
+            if outqueue_here().confirm_update(&line) > 0 {
+                log("fila de envio: correção ou reação confirmada pelo Prose, saiu da fila");
+            }
             // Só o balão que mudou é trocado (antes a conversa inteira era
             // redesenhada a cada reação e voltava para o fim).
             let changed = STATE.with(|s| {
@@ -3742,8 +3754,8 @@ fn show_queued(item: &outqueue::Item) {
 
 /// Os balões da fila da conta (abertura do app, nova conexão, queda).
 fn show_queue() {
-    for item in outqueue_here().load() {
-        show_queued(&item);
+    for item in outqueue_here().load().iter().filter(|it| it.kind.is_message()) {
+        show_queued(item);
     }
 }
 
@@ -3778,18 +3790,65 @@ fn flush_queue() {
     log(&format!("fila de envio: {} item(ns) guardado(s) sem conexão; enviando", items.len()));
     let mut sent = 0;
     for item in &items {
+        // Correção ou reação que a mensagem já tem (mandada antes de o app
+        // fechar): sai da fila sem ir de novo; a reação iria desfazer.
+        if let (Some(target), false) = (item_target(item), item.kind.is_message()) {
+            if message_line(&item.peer, target).is_some_and(|l| q.confirm_update(&l) > 0) {
+                sent += 1;
+                continue;
+            }
+        }
         let ok = with_session(|sess| match &item.kind {
             outqueue::Kind::Text(t) => sess.send_message(&item.peer, t, item.encrypt_new),
             outqueue::Kind::File(p) => sess.send_file(&item.peer, p, item.encrypt_new),
+            outqueue::Kind::Edit { target, text } => sess.edit(&item.peer, target, text),
+            outqueue::Kind::React { target, emoji, .. } => sess.react(&item.peer, target, emoji),
         });
         if !ok {
             break;
         }
         q.mark_sent(&item.id);
-        remove_bubble(&item.peer, &item.id);
+        if item.kind.is_message() {
+            remove_bubble(&item.peer, &item.id);
+        }
         sent += 1;
     }
     log(&format!("fila de envio: {sent} de {} entregue(s) à conexão", items.len()));
+}
+
+fn item_target(item: &outqueue::Item) -> Option<&str> {
+    match &item.kind {
+        outqueue::Kind::Edit { target, .. } | outqueue::Kind::React { target, .. } => Some(target),
+        _ => None,
+    }
+}
+
+/// A mensagem `id` como o Prose a deu (sem o que está na fila).
+fn message_line(peer: &str, id: &str) -> Option<Line> {
+    STATE.with(|s| {
+        s.borrow().conversations.get(peer)?.entries.iter().rev().find_map(|e| match e {
+            Entry::Message(l) if l.id == id => Some(l.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// Desenha de novo o balão da mensagem `id` (mudou algo na fila).
+fn refresh_bubble(peer: &str, id: &str) {
+    if open_peer().as_deref() != Some(peer) {
+        return;
+    }
+    let found = STATE.with(|s| {
+        let s = s.borrow();
+        let conv = s.conversations.get(peer)?;
+        let index = conv.entries.iter().rposition(|e| matches!(e, Entry::Message(l) if l.id == id))?;
+        Some((index, entry_bubble(&conv.entries, index)))
+    });
+    let Some((index, item)) = found else { return };
+    let replaced = STATE.with(|s| s.borrow().ui.as_ref().map(|ui| xaml::replace_named_element(&ui.messages, &format!("msg{index}"), &item)));
+    if let Some(Err(e)) = replaced {
+        log(&format!("balão: {e}"));
+    }
 }
 
 fn add_message(peer: &str, line: Line, incoming: bool) {
@@ -5663,9 +5722,34 @@ fn on_send() {
             let online = STATE.with(|s| s.borrow().online);
             if let Some((edit_peer, id)) = EDITING.with(|e| e.borrow().clone()) {
                 if edit_peer == peer {
-                    if !(online && with_session(|sess| sess.edit(&peer, &id, &text))) {
-                        notice("sem conexão: a correção não foi enviada");
-                        return;
+                    let q = outqueue_here();
+                    if id.starts_with("fila-") {
+                        // A mensagem ainda está na fila: muda o texto dela.
+                        if q.edit_queued(&id, &text) {
+                            STATE.with(|s| {
+                                let mut s = s.borrow_mut();
+                                let line = s.conversations.get_mut(&peer).and_then(|c| {
+                                    c.entries.iter_mut().rev().find_map(|e| match e {
+                                        Entry::Message(l) if l.id == id => Some(l),
+                                        _ => None,
+                                    })
+                                });
+                                if let Some(l) = line {
+                                    l.body = text.clone();
+                                }
+                            });
+                            refresh_bubble(&peer, &id);
+                            log("fila de envio: mensagem da fila corrigida");
+                        }
+                    } else if !(online && can_send_now() && with_session(|sess| sess.edit(&peer, &id, &text))) {
+                        if !can_queue() {
+                            notice("sem conexão: a correção não foi enviada");
+                            return;
+                        }
+                        q.push_edit(&peer, &id, &text);
+                        log(&format!("fila de envio: correção guardada sem conexão ({} na fila)", q.load().len()));
+                        notice("sem conexão: a correção vai quando a conexão voltar");
+                        refresh_bubble(&peer, &id);
                     }
                     clear_reply();
                     clear_input();
@@ -5766,9 +5850,32 @@ fn toggle_menu_part(emojis: bool) {
 fn react_with(emoji: &str) {
     let Some((peer, line)) = menu_line() else { return };
     close_message_menu();
-    if line.id.is_empty() || !(is_online() && with_session(|sess| sess.react(&peer, &line.id, emoji))) {
-        notice("sem conexão: a reação não foi enviada");
+    if line.id.is_empty() {
+        return;
     }
+    if line.pending {
+        notice("a reação só pode ir depois que a mensagem sair");
+        return;
+    }
+    let q = outqueue_here();
+    // Já há esta reação na fila: tocar de novo desfaz, sem ir ao servidor.
+    let queued = q.react_queued(&line.id, emoji);
+    if !queued && can_send_now() && with_session(|sess| sess.react(&peer, &line.id, emoji)) {
+        return;
+    }
+    if !can_queue() {
+        notice("sem conexão: a reação não foi enviada");
+        return;
+    }
+    let on = !line.reactions.iter().any(|(e, _, mine)| e == emoji && *mine);
+    match q.push_react(&peer, &line.id, emoji, on) {
+        Some(_) => {
+            log(&format!("fila de envio: reação guardada sem conexão ({} na fila)", q.load().len()));
+            notice("sem conexão: a reação vai quando a conexão voltar");
+        }
+        None => log("fila de envio: reação desfeita antes de sair, tirada da fila"),
+    }
+    refresh_bubble(&peer, &line.id);
 }
 
 fn on_menu_reply() {
@@ -6814,6 +6921,8 @@ fn on_menu_edit() {
     if !can_edit(&line) {
         return;
     }
+    // Com correção na fila, o texto a corrigir é o dela.
+    let line = outqueue_here().overlay(&line).map(|l| Line { pending: line.pending, ..l }).unwrap_or(line);
     REPLY.with(|r| *r.borrow_mut() = None);
     EDITING.with(|e| *e.borrow_mut() = Some((peer, line.id.clone())));
     let excerpt: String = summary(&line.body).chars().take(120).collect();

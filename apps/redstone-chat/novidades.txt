@@ -1,3 +1,4 @@
+• Sem conexão, correções e reações também ficam guardadas: o balão mostra a mudança com um relógio e ela sai quando a rede volta.
 • Sem conexão, mensagens, áudios e anexos ficam na conversa com um relógio e são enviados sozinhos quando a rede volta.
 • Mensagem escrita sem rede não se perde se o Windows fechar o app: na próxima abertura ela é conferida e enviada.
 • Se a conexão cair por muito tempo, o app confere no servidor se as últimas mensagens chegaram e reenvia só as que faltaram.
