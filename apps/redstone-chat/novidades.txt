@@ -1,3 +1,5 @@
+• Sem conexão, mensagens, áudios e anexos ficam na conversa com um relógio e são enviados sozinhos quando a rede volta.
+• Mensagem escrita sem rede não se perde se o Windows fechar o app: na próxima abertura ela é conferida e enviada.
 • Se a conexão cair por muito tempo, o app confere no servidor se as últimas mensagens chegaram e reenvia só as que faltaram.
 • Sair do app e voltar não entra de novo em todas as salas: a conexão retoma a sessão guardada no servidor (mais rápido e menos dados).
 • Mensagens que chegam com o celular sem rede agora avisam assim que a rede volta.

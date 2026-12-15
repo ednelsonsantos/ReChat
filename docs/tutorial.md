@@ -36,6 +36,7 @@ Precisa de um Lumia com Windows 10 Mobile 1703 (build 15063) ou mais novo.
    - Nas atualizações, basta o pacote novo: ele instala por cima e mantém contas, conversas e chaves.
    - Erro `0x80073CFD` ("A Prerequisite for an install could not be satisfied"): o Windows do aparelho é mais antigo que o 1703. Veja a versão em *Configurações > Sistema > Sobre*.
    - Erro `0x80073CF3` ("dependency or conflict validation"): faltou o VCLibs (ARM, não x86) como dependência, ou há outra versão do RedstoneChat instalada; desinstale e tente de novo.
+   - O pacote instala ("Success"), mas o app mostra a tela preta e fecha sem escrever nada no log, e o Device Portal responde `0x80040200` ("Unavailable") ao abrir: o Windows do aparelho ficou num estado ruim, em que só abrem as versões que ele já conhecia (visto em 14/12/2026, junto com o "reiniciar" sumido do menu). Não é o pacote. Reinicie o aparelho (ligar + volume para baixo por 10 s, se o menu não oferecer) e instale de novo por cima. Não desinstale: isso apaga contas, conversas e chaves OMEMO.
 
 ## 2. Entrar na conta
 

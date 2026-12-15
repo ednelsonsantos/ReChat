@@ -112,6 +112,8 @@ pub struct Line {
     pub read: bool,
     /// Corrigida depois de enviada (XEP-0308).
     pub edited: bool,
+    /// Na fila de envio sem conexão (balão provisório, com relógio).
+    pub pending: bool,
 }
 
 /// Banco do Prose da sessão atual: liga o id da mensagem na tela ao id que
@@ -716,8 +718,10 @@ async fn session(
     ));
     let keys = crate::omemo_keys::Keys::open(dir.join("omemo-chaves.txt"));
     let signal = Arc::new(crate::omemo_keys::Keeper::new(signal, keys.clone()));
+    // Nossas mensagens sem confirmação do servidor: sobrevivem ao app fechado.
+    let outbox = connector::Outbox::open(dir.join("pendentes.txt"));
     let client = Client::builder()
-        .set_connector_provider(connector::provider(server, leaving.clone(), keys.clone(), link.clone()))
+        .set_connector_provider(connector::provider(server, leaving.clone(), keys.clone(), link.clone(), outbox))
         .set_encryption_service(signal)
         .set_store(store)
         .set_avatar_repository(avatars)
@@ -1810,6 +1814,7 @@ fn to_line(m: prose_core_client::dtos::Message, me: &UserId, nick: Option<&str>)
         delivered: m.flags.is_delivered,
         read: m.flags.is_read,
         edited: m.flags.is_edited,
+        pending: false,
         body,
         stamp: m.timestamp.timestamp(),
         author,
@@ -2014,6 +2019,7 @@ mod own_send_tests {
             delivered: false,
             read: false,
             edited: false,
+            pending: false,
         }
     }
 

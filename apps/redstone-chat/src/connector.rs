@@ -27,6 +27,7 @@
 //!   queda e o app entra do zero, como antes.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,7 @@ struct Connector {
     leaving: Leaving,
     keys: Arc<crate::omemo_keys::Keys>,
     link: Link,
+    outbox: Arc<Outbox>,
 }
 
 /// Ligada pela sessão antes de ela mesma pedir o fim da conexão (trocar de
@@ -140,9 +142,21 @@ impl LinkState {
     }
 }
 
-pub fn provider(server: Server, leaving: Leaving, keys: Arc<crate::omemo_keys::Keys>, link: Link) -> ConnectorProvider {
+pub fn provider(
+    server: Server,
+    leaving: Leaving,
+    keys: Arc<crate::omemo_keys::Keys>,
+    link: Link,
+    outbox: Arc<Outbox>,
+) -> ConnectorProvider {
     Box::new(move || {
-        Box::new(Connector { server: server.clone(), leaving: leaving.clone(), keys: keys.clone(), link: link.clone() })
+        Box::new(Connector {
+            server: server.clone(),
+            leaving: leaving.clone(),
+            keys: keys.clone(),
+            link: link.clone(),
+            outbox: outbox.clone(),
+        })
     })
 }
 
@@ -252,15 +266,18 @@ struct Sm {
 }
 
 impl Sm {
-    fn acked(&mut self, h: u32) {
+    /// Tira da fila o que o servidor confirmou e devolve essas stanzas.
+    fn acked(&mut self, h: u32) -> Vec<Element> {
+        let mut done = Vec::new();
         while let Some((n, _, _)) = self.unacked.front() {
             // Contagem circular (volta a 0 depois de 2^32).
             if h.wrapping_sub(*n) < 1 << 31 {
-                self.unacked.pop_front();
+                done.extend(self.unacked.pop_front().map(|(_, el, _)| el));
             } else {
                 break;
             }
         }
+        done
     }
 }
 
@@ -372,7 +389,7 @@ async fn reconnect(ctx: &Ctx, sm: &mut Sm, park: &mut watch::Receiver<bool>, sin
         match time::timeout(Duration::from_secs(30), try_resume(ctx, sm)).await {
             Ok(Ok((mut stream, h))) => {
                 let before = sm.unacked.len();
-                sm.acked(h);
+                ctx.outbox.confirm(&sm.acked(h));
                 let mut resent = 0;
                 for (_, el, _) in &sm.unacked {
                     if stream.send(Packet::Stanza(el.clone())).await.is_err() {
@@ -445,10 +462,11 @@ impl ConnectorTrait for Connector {
             closed: Arc::new(AtomicBool::new(false)),
             leaving: self.leaving.clone(),
             hold: Arc::new(Mutex::new(None)),
+            outbox: self.outbox.clone(),
         };
-        // Mensagens da conexão anterior que o servidor não confirmou (a
-        // retomada foi recusada): conferidas no arquivo e reenviadas se faltarem.
-        let pending = take_pending(&ctx.jid);
+        // Mensagens de conexões anteriores (até de outra abertura do app) que
+        // o servidor não confirmou: conferidas no arquivo e reenviadas se faltarem.
+        let pending = self.outbox.snapshot();
         Ok(Box::new(Connection::new(ctx, stream, sm, early, pending, self.leaving.clone())))
     }
 }
@@ -482,11 +500,13 @@ struct Ctx {
     sender: Arc<UnboundedSender<Packet>>,
     /// O fim já foi avisado ao Prose (pela tarefa ou por `disconnect`).
     closed: Arc<AtomicBool>,
-    /// A sessão pediu o fim: o que ficou sem confirmação não é conferido depois.
+    /// A sessão pediu o fim (não é queda).
     leaving: Leaving,
     /// Relógios do Prose parados até esse instante (sem conexão, ou logo
     /// depois de retomar). `None`: correndo.
     hold: Arc<Mutex<Option<Instant>>>,
+    /// Nossas mensagens ainda sem confirmação, também em arquivo.
+    outbox: Arc<Outbox>,
 }
 
 impl Ctx {
@@ -518,7 +538,7 @@ impl Ctx {
         }
         self.link.live.store(false, Ordering::SeqCst);
         (self.event_handler)(
-            Box::new(Connection::with_sender(self.sender.clone())),
+            Box::new(Connection::with_sender(self.sender.clone(), self.outbox.clone())),
             ConnectionEvent::Disconnected { error: Some(ConnectionError::Generic { msg }) },
         )
         .await;
@@ -539,7 +559,7 @@ impl Ctx {
         if crate::sticker::scan(&stanza) && !STICKER_LOGGED.swap(true, Ordering::Relaxed) {
             crate::log("figurinha recebida (XEP-0449): marcador anotado");
         }
-        let conn = Connection::with_sender(self.sender.clone());
+        let conn = Connection::with_sender(self.sender.clone(), self.outbox.clone());
         (self.event_handler)(Box::new(conn), ConnectionEvent::Stanza(stanza)).await;
     }
 }
@@ -561,7 +581,7 @@ async fn run(
     let mut check = Check::start(pending);
     if let (Some(c), Some(s)) = (check.as_mut(), stream.as_mut()) {
         for q in c.queries() {
-            if let Err(e) = send_counted(s, &mut sm, q).await {
+            if let Err(e) = send_counted(s, &mut sm, q, &ctx.outbox).await {
                 crate::log(&format!("conferência no arquivo: a consulta não saiu ({e})"));
             }
         }
@@ -606,7 +626,7 @@ async fn run(
                 }
                 Err(Retry::Parked) => {}
                 Err(Retry::Failed(why)) => {
-                    stash(&ctx, &mut sm, &mut check, &mut rx);
+                    left(&ctx);
                     ctx.report(why).await;
                     break;
                 }
@@ -633,7 +653,7 @@ async fn run(
                                 }
                             } else if el.name() == "a" {
                                 if let Some(h) = el.attr("h").and_then(|h| h.parse().ok()) {
-                                    state.acked(h);
+                                    ctx.outbox.confirm(&state.acked(h));
                                 }
                                 state.asked = None;
                             }
@@ -667,7 +687,7 @@ async fn run(
                     break;
                 }
                 Some(Packet::Stanza(el)) => {
-                    if let Err(e) = send_counted(s, &mut sm, el).await {
+                    if let Err(e) = send_counted(s, &mut sm, el, &ctx.outbox).await {
                         lost = Some(e);
                     }
                 }
@@ -691,8 +711,8 @@ async fn run(
                     }
                 }
                 if let Some(c) = check.as_mut() {
-                    for el in c.poll() {
-                        if let Err(e) = send_counted(s, &mut sm, el).await {
+                    for el in c.poll(&ctx.outbox) {
+                        if let Err(e) = send_counted(s, &mut sm, el, &ctx.outbox).await {
                             lost = Some(e);
                             break;
                         }
@@ -714,23 +734,28 @@ async fn run(
             ctx.offline();
             continue;
         }
-        stash(&ctx, &mut sm, &mut check, &mut rx);
+        left(&ctx);
         ctx.report(why).await;
         break;
     }
     // Ping sem resposta (o Prose fecha) ou fim de outro jeito que não foi pedido.
-    stash(&ctx, &mut sm, &mut check, &mut rx);
+    left(&ctx);
 }
 
 /// Envia contando (XEP-0198); a primeira sem confirmação leva um `<r/>` junto.
-async fn send_counted(s: &mut Stream, sm: &mut Option<Sm>, el: Element) -> Result<(), String> {
+async fn send_counted(s: &mut Stream, sm: &mut Option<Sm>, el: Element, outbox: &Outbox) -> Result<(), String> {
     if let Some(state) = sm.as_mut() {
         if is_stanza(&el) {
             state.outbound = state.outbound.wrapping_add(1);
             state.unacked.push_back((state.outbound, el.clone(), Utc::now()));
         }
     }
+    let copy = worth(&el).then(|| el.clone());
     s.send(Packet::Stanza(el)).await.map_err(|e| e.to_string())?;
+    if let Some(copy) = copy {
+        // Sem XEP-0198 nada confirma: sai da lista ao sair pelo socket.
+        outbox.sent(&copy, sm.is_some());
+    }
     if let Some(state) = sm.as_mut() {
         if state.asked.is_none() && !state.unacked.is_empty() {
             state.asked = Some(Instant::now());
@@ -743,10 +768,12 @@ async fn send_counted(s: &mut Stream, sm: &mut Option<Sm>, el: Element) -> Resul
 // --- Conferência no arquivo (MAM) do que ficou sem confirmação ---------------
 //
 // Quando a retomada é recusada, o servidor não diz quais das nossas chegaram.
-// As mensagens sem confirmação ficam guardadas aqui e, no login seguinte da
-// mesma conta, o app consulta o arquivo (o nosso, nas conversas; o da sala, nas
-// salas) perto da hora do envio. Achou a mesma identificação: chegou. Não
-// achou: vai de novo, com a mesma identificação (quem recebe descarta repetida).
+// As mensagens sem confirmação ficam guardadas aqui, também em arquivo (o
+// Windows fecha o app fora da tela quando falta memória), e, no login seguinte
+// da mesma conta, o app consulta o arquivo do servidor (o nosso, nas conversas;
+// o da sala, nas salas) perto da hora do envio. Achou a mesma identificação:
+// chegou. Não achou: vai de novo, com a mesma identificação (quem recebe
+// descarta repetida).
 
 const MAM: &str = "urn:xmpp:mam:2";
 const QUERY_PREFIX: &str = "rs-confere-";
@@ -754,17 +781,17 @@ const QUERY_PREFIX: &str = "rs-confere-";
 const CHECK_WAIT: Duration = Duration::from_secs(20);
 /// Sala que ainda não entrou: espera isso antes de reenviar mesmo assim.
 const ROOM_WAIT: Duration = Duration::from_secs(60);
+/// Guardada há mais que isso: não vai mais de novo.
+const OUTBOX_MAX_AGE: i64 = 3 * 24 * 3600;
 
 /// Mensagem nossa sem confirmação do servidor.
+#[derive(Clone)]
 struct Pending {
     el: Element,
     at: DateTime<Utc>,
     /// Saiu pelo socket (senão nem chegou a sair: reenvia sem consultar).
     sent: bool,
 }
-
-/// Por conta (endereço sem recurso).
-static PENDING: Mutex<Vec<(String, Vec<Pending>)>> = Mutex::new(Vec::new());
 
 fn bare(jid: &str) -> &str {
     jid.split('/').next().unwrap_or(jid)
@@ -790,42 +817,143 @@ fn ids_of(el: &Element) -> Vec<String> {
     ids
 }
 
-/// Guarda o que ficou sem confirmação para o próximo login da conta.
-fn stash(ctx: &Ctx, sm: &mut Option<Sm>, check: &mut Option<Check>, rx: &mut UnboundedReceiver<Packet>) {
-    let mut items = check.take().map(|c| c.into_items()).unwrap_or_default();
-    if let Some(state) = sm.as_mut() {
-        items.extend(state.unacked.drain(..).filter(|(_, el, _)| worth(el)).map(|(_, el, at)| Pending { el, at, sent: true }));
+/// A mesma mensagem nossa (pelo id que o Prose deu).
+fn same(a: &Element, b: &Element) -> bool {
+    a.attr("id").is_some() && a.attr("id") == b.attr("id")
+}
+
+/// Uma linha do arquivo: segundos, saiu (0/1) e a stanza em base64.
+fn format_pending(p: &Pending) -> String {
+    use base64::Engine;
+    let xml = String::from(&p.el);
+    format!("{} {} {}\n", p.at.timestamp(), u8::from(p.sent), base64::engine::general_purpose::STANDARD.encode(xml))
+}
+
+fn parse_pending(line: &str) -> Option<Pending> {
+    use base64::Engine;
+    let mut parts = line.split(' ');
+    let at = DateTime::<Utc>::from_timestamp(parts.next()?.parse().ok()?, 0)?;
+    let sent = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let xml = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(parts.next()?).ok()?).ok()?;
+    let el: Element = xml.parse().ok()?;
+    worth(&el).then_some(Pending { el, at, sent })
+}
+
+/// As nossas mensagens ainda sem confirmação do servidor, de uma conta: na
+/// memória e num arquivo na pasta dela, gravado a cada mudança. Entra quando o
+/// Prose manda, sai quando o servidor confirma (ou quando o arquivo dele mostra
+/// que chegou).
+pub struct Outbox {
+    path: PathBuf,
+    items: Mutex<Vec<Pending>>,
+}
+
+impl Outbox {
+    pub fn open(path: PathBuf) -> Arc<Outbox> {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let now = Utc::now();
+        let items: Vec<Pending> =
+            text.lines().filter_map(parse_pending).filter(|p| (now - p.at).num_seconds() < OUTBOX_MAX_AGE).collect();
+        if !items.is_empty() {
+            crate::log(&format!(
+                "pendentes: {} mensagem(ns) nossa(s) sem confirmação, guardada(s) em arquivo; confiro ao entrar",
+                items.len()
+            ));
+        }
+        Arc::new(Outbox { path, items: Mutex::new(items) })
     }
-    while let Ok(p) = rx.try_recv() {
-        if let Packet::Stanza(el) = p {
-            if worth(&el) {
-                items.push(Pending { el, at: Utc::now(), sent: false });
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Pending>> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, items: &[Pending]) {
+        let result = if items.is_empty() {
+            match std::fs::remove_file(&self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                r => r,
             }
+        } else {
+            // Arquivo novo ao lado e troca: uma queda no meio não perde o antigo.
+            let text: String = items.iter().map(format_pending).collect();
+            let new = self.path.with_extension("novo");
+            std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &self.path))
+        };
+        if let Err(e) = result {
+            crate::log(&format!("pendentes: não gravei o arquivo: {e}"));
         }
     }
-    if items.is_empty() || ctx.leaving.load(Ordering::SeqCst) {
-        return;
-    }
-    crate::log(&format!(
-        "conexão principal: {} mensagem(ns) nossa(s) sem confirmação do servidor; confiro no arquivo ao entrar de novo",
-        items.len()
-    ));
-    let account = ctx.jid.to_bare().to_string();
-    if let Ok(mut all) = PENDING.lock() {
-        match all.iter_mut().find(|(a, _)| *a == account) {
-            Some((_, list)) => list.extend(items),
-            None => all.push((account, items)),
+
+    /// O Prose mandou: ainda não saiu pelo socket.
+    fn add(&self, el: &Element) {
+        if !worth(el) || el.attr("id").is_none() {
+            return;
         }
+        let mut items = self.lock();
+        if items.iter().any(|p| same(&p.el, el)) {
+            return;
+        }
+        items.push(Pending { el: el.clone(), at: Utc::now(), sent: false });
+        self.save(&items);
+    }
+
+    /// Saiu pelo socket. `tracked`: o servidor vai confirmar (sem XEP-0198 não
+    /// há como saber, e ela sai da lista).
+    fn sent(&self, el: &Element, tracked: bool) {
+        if !worth(el) || el.attr("id").is_none() {
+            return;
+        }
+        let mut items = self.lock();
+        match (items.iter().position(|p| same(&p.el, el)), tracked) {
+            (Some(i), true) => {
+                items[i].sent = true;
+                items[i].at = Utc::now();
+            }
+            (None, true) => items.push(Pending { el: el.clone(), at: Utc::now(), sent: true }),
+            (Some(i), false) => {
+                items.remove(i);
+            }
+            (None, false) => return,
+        }
+        self.save(&items);
+    }
+
+    /// Confirmadas pelo servidor (ou achadas no arquivo dele).
+    fn confirm(&self, els: &[Element]) {
+        if els.is_empty() {
+            return;
+        }
+        let mut items = self.lock();
+        let before = items.len();
+        items.retain(|p| !els.iter().any(|el| same(&p.el, el)));
+        if items.len() != before {
+            self.save(&items);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Pending> {
+        self.lock().clone()
+    }
+
+    fn len(&self) -> usize {
+        self.lock().len()
     }
 }
 
-fn take_pending(jid: &Jid) -> Vec<Pending> {
-    let account = jid.to_bare().to_string();
-    let Ok(mut all) = PENDING.lock() else { return Vec::new() };
-    match all.iter().position(|(a, _)| *a == account) {
-        Some(i) => all.remove(i).1,
-        None => Vec::new(),
+/// A conexão acabou: o que ficou sem confirmação continua na lista (e no
+/// arquivo) para o próximo login da conta.
+fn left(ctx: &Ctx) {
+    let n = ctx.outbox.len();
+    if n == 0 || ctx.leaving.load(Ordering::SeqCst) {
+        return;
     }
+    crate::log(&format!(
+        "conexão principal: {n} mensagem(ns) nossa(s) sem confirmação do servidor; confiro no arquivo ao entrar de novo"
+    ));
 }
 
 /// Uma consulta ao arquivo: o nosso (`None`) ou o de uma sala.
@@ -952,8 +1080,8 @@ impl Check {
         false
     }
 
-    /// O que já pode ir de novo.
-    fn poll(&mut self) -> Vec<Element> {
+    /// O que já pode ir de novo. As que o arquivo mostrou que chegaram saem da lista.
+    fn poll(&mut self, outbox: &Outbox) -> Vec<Element> {
         if !self.decided && (self.queries.iter().all(|q| q.done) || self.started.elapsed() >= CHECK_WAIT) {
             self.decided = true;
             for p in std::mem::take(&mut self.items) {
@@ -962,6 +1090,7 @@ impl Check {
                 let checked = q.is_some_and(|q| q.done && !q.blind);
                 if checked && ids_of(&p.el).iter().any(|id| self.found.contains(id)) {
                     self.arrived += 1;
+                    outbox.confirm(std::slice::from_ref(&p.el));
                 } else {
                     self.missing.push(p.el);
                 }
@@ -984,14 +1113,6 @@ impl Check {
 
     fn done(&self) -> bool {
         self.decided && self.missing.is_empty()
-    }
-
-    /// O que ainda não teve veredito nem saiu de novo (a conexão caiu no meio).
-    fn into_items(self) -> Vec<Pending> {
-        let now = Utc::now();
-        let mut items = self.items;
-        items.extend(self.missing.into_iter().map(|el| Pending { el, at: now, sent: false }));
-        items
     }
 }
 
@@ -1023,6 +1144,7 @@ fn mam_query(id: &str, to: Option<&str>, start: DateTime<Utc>, end: DateTime<Utc
 
 struct Connection {
     sender: Arc<UnboundedSender<Packet>>,
+    outbox: Arc<Outbox>,
     /// Só na conexão "dona" (a que o Prose guarda); as cópias passadas aos
     /// avisos não têm.
     owner: Option<Owner>,
@@ -1056,7 +1178,7 @@ impl Connection {
                     if !ctx.timers_running() {
                         continue;
                     }
-                    let conn = Connection::with_sender(ctx.sender.clone());
+                    let conn = Connection::with_sender(ctx.sender.clone(), ctx.outbox.clone());
                     let fut = (ctx.event_handler)(Box::new(conn), event());
                     task::spawn(async move { fut.await });
                 }
@@ -1065,11 +1187,11 @@ impl Connection {
         let ping = timer(Duration::from_secs(60), || ConnectionEvent::PingTimer);
         let timeout = timer(Duration::from_secs(2), || ConnectionEvent::TimeoutTimer);
 
-        Connection { sender: ctx.sender.clone(), owner: Some(Owner { ctx, leaving, task, ping, timeout }) }
+        Connection { sender: ctx.sender.clone(), outbox: ctx.outbox.clone(), owner: Some(Owner { ctx, leaving, task, ping, timeout }) }
     }
 
-    fn with_sender(sender: Arc<UnboundedSender<Packet>>) -> Self {
-        Connection { sender, owner: None }
+    fn with_sender(sender: Arc<UnboundedSender<Packet>>, outbox: Arc<Outbox>) -> Self {
+        Connection { sender, outbox, owner: None }
     }
 }
 
@@ -1219,7 +1341,12 @@ impl ConnectionTrait for Connection {
         if retract_outgoing(&mut stanza) {
             crate::log("retirada enviada nos dois formatos (message-retract:0 e :1)");
         }
+        // Entra na lista só se foi para a conexão (numa já encerrada o Prose recebe o erro).
+        let copy = worth(&stanza).then(|| stanza.clone());
         self.sender.send(Packet::Stanza(stanza))?;
+        if let Some(copy) = copy {
+            self.outbox.add(&copy);
+        }
         Ok(())
     }
 
@@ -1240,7 +1367,7 @@ impl ConnectionTrait for Connection {
         }
         crate::log("conexão principal fechada pelo Prose (ping sem resposta); avisando para entrar de novo");
         let fut = (owner.ctx.event_handler)(
-            Box::new(Connection::with_sender(self.sender.clone())),
+            Box::new(Connection::with_sender(self.sender.clone(), self.outbox.clone())),
             ConnectionEvent::Disconnected {
                 error: Some(ConnectionError::Generic { msg: "o servidor parou de responder (ping sem resposta)".into() }),
             },
@@ -1297,6 +1424,12 @@ mod sm_tests {
             Pending { el: msg("c", "sala@conf.exemplo.org", "groupchat"), at, sent: true },
             Pending { el: msg("d", "bia@exemplo.org", "chat"), at, sent: false },
         ];
+        let path = std::env::temp_dir().join(format!("redstone-pendentes-a-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let outbox = Outbox::open(path.clone());
+        for p in &items {
+            outbox.add(&p.el);
+        }
         let mut c = Check::start(items).unwrap();
         let qs = c.queries();
         assert_eq!(qs.len(), 2);
@@ -1307,8 +1440,11 @@ mod sm_tests {
         assert!(c.take(&fin("rs-confere-1")));
         assert!(c.take(&fin("rs-confere-2")));
         // A da sala espera a entrada na sala.
-        let out: Vec<_> = c.poll().iter().map(|e| e.attr("id").unwrap().to_string()).collect();
+        let mut out: Vec<_> = c.poll(&outbox).iter().map(|e| e.attr("id").unwrap().to_string()).collect();
+        out.sort();
         assert_eq!(out, vec!["b", "d"]);
+        // "a" chegou: saiu da lista guardada.
+        assert_eq!(outbox.snapshot().iter().map(|p| p.el.attr("id").unwrap().to_string()).collect::<Vec<_>>(), vec!["b", "c", "d"]);
         assert!(!c.done());
         let joined = Element::builder("presence", ns::JABBER_CLIENT)
             .attr("from", "sala@conf.exemplo.org/eu")
@@ -1319,10 +1455,45 @@ mod sm_tests {
             )
             .build();
         assert!(!c.take(&joined));
-        let out: Vec<_> = c.poll().iter().map(|e| e.attr("id").unwrap().to_string()).collect();
+        let out: Vec<_> = c.poll(&outbox).iter().map(|e| e.attr("id").unwrap().to_string()).collect();
         assert_eq!(out, vec!["c"]);
         assert!(c.done());
         assert_eq!((c.arrived, c.resent), (1, 3));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lista_sobrevive_ao_app_fechado() {
+        let path = std::env::temp_dir().join(format!("redstone-pendentes-b-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let outbox = Outbox::open(path.clone());
+        outbox.add(&msg("a", "ana@exemplo.org", "chat"));
+        outbox.add(&msg("b", "sala@conf.exemplo.org", "groupchat"));
+        outbox.sent(&msg("a", "ana@exemplo.org", "chat"), true);
+        // Digitando não entra.
+        outbox.add(&Element::builder("message", ns::JABBER_CLIENT).attr("id", "t").build());
+
+        // App fechado e aberto de novo: a lista vem do arquivo.
+        let again = Outbox::open(path.clone());
+        let items = again.snapshot();
+        assert_eq!(items.iter().map(|p| (p.el.attr("id").unwrap(), p.sent)).collect::<Vec<_>>(), vec![("a", true), ("b", false)]);
+        assert_eq!(items[1].el.attr("type"), Some("groupchat"));
+
+        // Confirmadas: o arquivo some.
+        again.confirm(&[msg("a", "x", "chat"), msg("b", "x", "chat")]);
+        assert!(!path.exists());
+        assert_eq!(Outbox::open(path.clone()).len(), 0);
+    }
+
+    #[test]
+    fn sem_confirmacao_do_servidor_sai_da_lista_ao_enviar() {
+        let path = std::env::temp_dir().join(format!("redstone-pendentes-c-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let outbox = Outbox::open(path.clone());
+        outbox.add(&msg("a", "ana@exemplo.org", "chat"));
+        outbox.sent(&msg("a", "ana@exemplo.org", "chat"), false);
+        assert_eq!(outbox.len(), 0);
+        assert!(!path.exists());
     }
 
     #[test]

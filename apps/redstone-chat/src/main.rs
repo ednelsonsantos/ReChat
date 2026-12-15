@@ -30,6 +30,7 @@
 mod connector;
 mod omemo;
 mod omemo_keys;
+mod outqueue;
 mod gif;
 mod session;
 mod accounts;
@@ -2240,6 +2241,10 @@ fn bubble_xaml_with(line: &Line, index: usize, extra_quote: Option<&str>) -> Str
 
 /// ✓ enviada, ✓✓ entregue no aparelho do contato, ✓✓ azul lida (XEP-0333).
 fn ticks_xaml(line: &Line) -> String {
+    if line.pending {
+        // Na fila de envio sem conexão: relógio (Segoe MDL2 "Clock").
+        return r##"<TextBlock Text="&#xE121;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="#FFFFFF" Margin="4,1,0,0"/>"##.to_string();
+    }
     let (text, color) = if line.read {
         ("\u{2713}\u{2713}", "#7FD4FF")
     } else if line.delivered {
@@ -2947,6 +2952,7 @@ fn connect(account: Account) {
         s.reconnect_at = None;
         s.session = Some(session);
     });
+    show_queue();
 }
 
 /// Sai da conta: desconecta, apaga do cofre e volta para o login.
@@ -3277,9 +3283,17 @@ fn on_tick(_args: Ptr) {
     STATE.with(|s| {
         let s = s.borrow();
         if let (false, Some(session)) = (s.paused, &s.session) {
-            APP_ONLINE.store(s.online && session.link_live(), std::sync::atomic::Ordering::SeqCst);
+            let live = s.online && session.link_live();
+            let was = APP_ONLINE.swap(live, std::sync::atomic::Ordering::SeqCst);
+            if live && !was {
+                LINK_BACK.with(|b| b.set(true));
+            }
         }
     });
+    // A sessão voltou sem passar pelo Online (retomada XEP-0198): a fila sai agora.
+    if LINK_BACK.with(|b| b.replace(false)) {
+        flush_queue();
+    }
 
     let retry = STATE.with(|s| {
         let s = s.borrow();
@@ -3337,6 +3351,7 @@ fn handle_event(event: Event) {
             vigia::start_others();
             merge_vigia_unread();
             refresh_status();
+            flush_queue();
         }
         Event::Contacts(list) => {
             vigia::save_names(&list);
@@ -3436,7 +3451,12 @@ fn handle_event(event: Event) {
                 send_read(&peer, &id);
             }
         }
-        Event::Sent { to, line } => add_message(&to, line, false),
+        Event::Sent { to, line } => {
+            if outqueue_here().confirm_text(&to, &line.body) {
+                log("fila de envio: mensagem registrada pelo Prose, saiu da fila");
+            }
+            add_message(&to, line, false)
+        }
         Event::SubscriptionRequest { from } => {
             let new = STATE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -3460,7 +3480,12 @@ fn handle_event(event: Event) {
             }
             refresh_lists();
         }
-        Event::Notice(text) => notice(&text),
+        Event::Notice(text) => {
+            if outqueue_here().confirm_file(&text) {
+                log("fila de envio: anexo enviado, saiu da fila");
+            }
+            notice(&text)
+        }
         Event::Encryption(states) => {
             STATE.with(|s| s.borrow_mut().encrypted.extend(states));
             refresh_chat_header();
@@ -3542,6 +3567,12 @@ fn handle_event(event: Event) {
                 (s.account.as_ref().map(|a| a.user.clone()).unwrap_or_default(), s.logging_in)
             });
             log(&format!("desconectado [{tried}]: {reason}"));
+            // Fila de envio: o entregue há pouco vai de novo na próxima conexão.
+            let settled = outqueue_here().connection_lost();
+            if settled > 0 {
+                log(&format!("fila de envio: {settled} item(ns) entregue(s) há mais de 30 s contam como enviados"));
+            }
+            show_queue();
             if logging_in {
                 // Primeira tentativa, pela tela de login: mostra o erro lá.
                 // E esquece a conta tentada: voltar ao app não pode tentar de
@@ -3667,6 +3698,100 @@ fn open_peer() -> Option<String> {
 
 /// Acrescenta uma mensagem à conversa com `peer`; recebida conta como nova se
 /// a conversa não estiver aberta.
+// ---------------------------------------------------------------------------
+// Fila de envio sem conexão (ver `outqueue`)
+// ---------------------------------------------------------------------------
+
+/// A fila da conta na tela.
+fn outqueue_here() -> outqueue::Queue {
+    outqueue::Queue::new(data_dir())
+}
+
+/// Há conta para guardar o envio (sem conta, não há para onde ir).
+fn can_queue() -> bool {
+    STATE.with(|s| s.borrow().account.is_some())
+}
+
+fn queue_text(peer: &str, body: &str, encrypt_new: bool) {
+    let q = outqueue_here();
+    let item = q.push_text(peer, body, encrypt_new);
+    log(&format!("fila de envio: mensagem guardada sem conexão ({} na fila)", q.load().len()));
+    show_queued(&item);
+}
+
+fn queue_file(peer: &str, path: &std::path::Path, encrypt_new: bool) -> bool {
+    let q = outqueue_here();
+    match q.push_file(peer, path, encrypt_new) {
+        Ok(item) => {
+            log(&format!("fila de envio: anexo guardado sem conexão ({} na fila)", q.load().len()));
+            show_queued(&item);
+            true
+        }
+        Err(e) => {
+            log(&format!("fila de envio: não guardei o anexo: {e}"));
+            false
+        }
+    }
+}
+
+/// Balão provisório do item (repetido não entra: mesmo id).
+fn show_queued(item: &outqueue::Item) {
+    let encrypted = room_info(&item.peer).is_none() && omemo_on(&item.peer);
+    add_message(&item.peer, outqueue::line(item, encrypted), false);
+}
+
+/// Os balões da fila da conta (abertura do app, nova conexão, queda).
+fn show_queue() {
+    for item in outqueue_here().load() {
+        show_queued(&item);
+    }
+}
+
+/// Tira um balão da conversa (provisório que foi enviado ou cancelado).
+fn remove_bubble(peer: &str, id: &str) {
+    let removed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(conv) = s.conversations.get_mut(peer) else { return false };
+        let before = conv.entries.len();
+        conv.entries.retain(|e| !matches!(e, Entry::Message(l) if l.id == id));
+        conv.entries.len() != before
+    });
+    if removed {
+        if open_peer().as_deref() == Some(peer) {
+            render_conversation();
+        }
+        refresh_lists();
+    }
+}
+
+/// Conectou: a fila vai para a sessão, na ordem (ela cumpre depois da carga
+/// inicial, já dentro das salas). O balão provisório dá lugar ao do Prose.
+fn flush_queue() {
+    if !can_send_now() {
+        return;
+    }
+    let q = outqueue_here();
+    let items = q.to_send();
+    if items.is_empty() {
+        return;
+    }
+    log(&format!("fila de envio: {} item(ns) guardado(s) sem conexão; enviando", items.len()));
+    let mut sent = 0;
+    for item in &items {
+        let ok = with_session(|sess| match &item.kind {
+            outqueue::Kind::Text(t) => sess.send_message(&item.peer, t, item.encrypt_new),
+            outqueue::Kind::File(p) => sess.send_file(&item.peer, p, item.encrypt_new),
+        });
+        if !ok {
+            break;
+        }
+        q.mark_sent(&item.id);
+        remove_bubble(&item.peer, &item.id);
+        sent += 1;
+    }
+    log(&format!("fila de envio: {sent} de {} entregue(s) à conexão", items.len()));
+}
+
 fn add_message(peer: &str, line: Line, incoming: bool) {
     let is_open = open_peer().as_deref() == Some(peer);
     // Desconhecido: vai para a guia CONVITES, sem aviso e sem contar como não lida.
@@ -3863,6 +3988,23 @@ fn notify_message(peer: &str, body: &str, stamp: i64) {
     if let Err(e) = notify::update_tile_for(&name, &summary(body), total_unread(), Some(&vigia::launch_arg(peer))) {
         log(&format!("live tile: {e}"));
     }
+}
+
+thread_local! {
+    static LINK_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Dá para enviar agora: conectado pelo Prose **e** com o socket de pé. Com a
+/// conexão principal retomando a sessão (sem rede), o Prose ainda se diz
+/// conectado e aceitaria a mensagem, mas ela não sairia (log 14/12 23:17).
+fn can_send_now() -> bool {
+    STATE
+        .try_with(|s| {
+            s.try_borrow()
+                .map(|s| s.online && !s.paused && s.session.as_ref().is_some_and(|x| x.link_live()))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 /// Conectado pelo Prose.
@@ -4132,8 +4274,10 @@ fn poll_photo_pick() {
             log(&format!("anexo escolhido: {}", path.display()));
             let encrypt_new = load_setting(OMEMO_DEFAULT, true) && room_info(&peer).is_none();
             send_reply_quote(&peer, encrypt_new);
-            if is_online() && with_session(|sess| sess.send_file(&peer, &path, encrypt_new)) {
+            if can_send_now() && with_session(|sess| sess.send_file(&peer, &path, encrypt_new)) {
                 notice("enviando o arquivo...");
+            } else if can_queue() && queue_file(&peer, &path, encrypt_new) {
+                notice("sem conexão: o arquivo vai quando a conexão voltar");
             } else {
                 notice("sem conexão: o arquivo não foi enviado");
             }
@@ -5536,9 +5680,14 @@ fn on_send() {
                 Some((_, excerpt)) => format!("> {}\n\n{text}", excerpt.replace('\n', "\n> ")),
                 None => text,
             };
-            if !(online && with_session(|sess| sess.send_message(&peer, &text, load_setting(OMEMO_DEFAULT, true) && room_info(&peer).is_none()))) {
-                notice("sem conexão: a mensagem não foi enviada");
-                return;
+            let encrypt_new = load_setting(OMEMO_DEFAULT, true) && room_info(&peer).is_none();
+            if !(can_send_now() && with_session(|sess| sess.send_message(&peer, &text, encrypt_new))) {
+                if !can_queue() {
+                    notice("sem conexão: a mensagem não foi enviada");
+                    return;
+                }
+                queue_text(&peer, &text, encrypt_new);
+                notice("sem conexão: a mensagem vai quando a conexão voltar");
             }
             // O balão aparece quando o Prose registra a mensagem (evento Sent).
             clear_reply();
@@ -5646,10 +5795,15 @@ fn send_reply_quote(peer: &str, encrypt_new: bool) {
         return;
     }
     let Some((_, excerpt)) = REPLY.with(|r| r.borrow().clone()) else { return };
-    if !is_online() {
+    let text = format!("> {}", excerpt.replace('\n', "\n> "));
+    if !can_send_now() {
+        // A mídia vai para a fila de envio: a citação vai antes, também na fila.
+        if can_queue() {
+            queue_text(peer, &text, encrypt_new);
+            clear_reply();
+        }
         return;
     }
-    let text = format!("> {}", excerpt.replace('\n', "\n> "));
     if with_session(|sess| sess.send_message(peer, &text, encrypt_new)) {
         clear_reply();
     }
@@ -5895,6 +6049,18 @@ fn on_menu_retract() {
     let Some((peer, line)) = menu_line() else { return };
     close_message_menu();
     if !line.mine || line.id.is_empty() {
+        return;
+    }
+    if line.pending {
+        // Ainda na fila de envio: só sai da fila (e o anexo, da pasta dela).
+        if let Some(item) = outqueue_here().remove(&line.id) {
+            if let outqueue::Kind::File(p) = &item.kind {
+                let _ = std::fs::remove_file(p);
+            }
+            log("fila de envio: item tirado da fila pela pessoa");
+        }
+        remove_bubble(&peer, &line.id);
+        notice("tirada da fila de envio");
         return;
     }
     if !(is_online() && with_session(|sess| sess.retract(&peer, &line.id))) {
@@ -6538,9 +6704,11 @@ fn poll_recording() {
                     }
                     let encrypt_new = load_setting(OMEMO_DEFAULT, true) && room_info(&rec.peer).is_none();
                     send_reply_quote(&rec.peer, encrypt_new);
-                    if is_online() && with_session(|sess| sess.send_file(&rec.peer, &path, encrypt_new)) {
+                    if can_send_now() && with_session(|sess| sess.send_file(&rec.peer, &path, encrypt_new)) {
                         log("voz: mensagem gravada, enviando");
                         notice("enviando a mensagem de voz...");
+                    } else if can_queue() && queue_file(&rec.peer, &path, encrypt_new) {
+                        notice("sem conexão: a mensagem de voz vai quando a conexão voltar");
                     } else {
                         notice("sem conexão: a mensagem de voz não foi enviada");
                     }
